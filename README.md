@@ -272,20 +272,22 @@ launchd ──> schedule/run-ritual.sh ──> claude -p "/daily" | "/planning" 
 - Open items: the hook also splits the block into asks (an inline ask after the heading, a list
   entry, a numbered line in bold or a paragraph, each with its continuation lines, deeper list
   lines and fenced text) and keeps each ask as an open item until `team.py needs close <id>` or
-  `team.py needs close all`. Asks that are only later or negated are not items. An item that the
+  `team.py needs close all`. Asks that are only later or negated are not items, with one exception
+  (see [Known limits](#known-limits-of-open-items-and-the-fact-scanner)). An item that the
   next block does not repeat stays in the "Needs you" item under "Still open from earlier turns",
   newest first, at most 7 lines and one line with the number of the others. An item that was in more than 10
   blocks, or in 2 or more blocks with its first block more than 24 hours old, becomes one
   waiting_user card, and the lead gets one note about it on the next prompt. An item that was in
   one block only closes with no card after 48 hours. When the user's next prompt says a step is
   done ("done", "approved", "sent", not as a question), the `UserPromptSubmit` hook adds the open
-  items and every waiting_user card to the lead's context, with the command that closes each one.
+  items and waiting_user cards to the lead's context, with the command that closes each one: at
+  most 12 lines, then one line with the number of the others and `team.py needs`.
 - Wake-up reminder: the `Stop` hook blocks the end of a lead turn once when the reply waits for
   somebody else and nothing will wake the lead: a "send the draft" item in the "What I need from
   you" block («відправ чернетку» in Ukrainian), or a line outside code blocks that waits for a named
   colleague's answer ("Waiting for Robin's reply", «Чекаю на відповідь Тараса»); the name starts
-  with a capital letter. A word from a fixed list (you, I, the lead, nobody, a reviewer, an
-  engineer or agent, a server, a bot, an API, the model names and Codex, Claude, CI, GitHub, GitLab,
+  with a capital letter. A word from a fixed list (you, I, the lead, nobody, a reviewer, the
+  Ukrainian words for engineer and agent, a server, a bot, an API, the model names and Codex, Claude, CI, GitHub, GitLab,
   Jira, Slack, Vault and Dependabot) or a word that starts with an entry of 4 or more letters, a name with
   digits and a negated wait ("no longer waiting") do not count. Other tool names do count. When the hook
   can read the session transcript, a `ScheduleWakeup` or `CronCreate` in the same turn that did not
@@ -553,8 +555,8 @@ With `{"dm_hold": "on"}` in `.claude/team/config.json` (or `TEAM_DM_HOLD=on` for
 hook keeps only its own copy when the target is a named teammate that is running, whose last tool
 call started less than 2 minutes ago, and whose handle is neither a lead name (`main`, `lead`,
 `team-lead`) nor the sender's own handle; a send with `notify_when_idle` goes the native way. The
-hook records the message, delivers it on the teammate's next tool call or holds the teammate's
-stop to give it, and denies the native send with "delivered, this is not an error". An absent key
+hook records the message, delivers it on a later tool call of the teammate (the inbox size limit
+can push it past the next one) or holds the teammate's stop to give it, and denies the native send with "delivered, this is not an error". An absent key
 or any value other than `on` (spaces around it and letter case do not matter) is `off`, and `off`
 handles a new SendMessage as before (`tests/test_dm_off.py` compares the two). The change applies on
 the next tool call.
@@ -568,8 +570,8 @@ was on is still delivered after the key goes off, or bounced the same way.
 
 Known limits while it is on:
 
-- When the teammate dies without its stop hook (a timeout or a kill) and the lead has no hook event
-  for a while, the held message waits for the next event of the lead.
+- When the teammate dies without its stop hook (a timeout or a kill), the held message waits for
+  the next hook event of the sender or of the lead.
 - After a bounce and a resend, the target can get the text two times.
 - A bounce that the end of the lead's turn showed comes once more with the lead's next tool call,
   and a team chat post that quotes the bounce's `[team chat #N]` makes the end of the turn count it
@@ -587,8 +589,9 @@ Known limits while it is on:
 - After `team.py needs close`, the dashboard shows the last block until the next end of the lead's
   turn or the next prompt. `team.py needs` and the done-word reminder show the closed state at once.
 - A span that starts with `<#`, `<@` or `<!` is a Slack form, so `<# of replicas: 42>` holds no fact.
-  A quote mark more than 2000 characters after `<` does not move the end of the span.
-- Inside a span, the number of a pull request in a second repository (`acme/b#42`) is dropped when
+  A quote mark that closes more than 2000 characters after the first `>` does not move the end of
+  the span.
+- The number of a pull request in a second repository (`acme/b#42`) is dropped when
   the text also has the URL of pull request 42 in another repository.
 - An exponent in lead output is refused also when its value is the same number (`42e0` for `42`).
 
