@@ -470,8 +470,9 @@ PROTOCOL.md tells agents to write in STE only while the check is on.
 
 ## Security scope gate
 
-Security work here means a run of an exploit or proof of concept, a scan, fuzzing, a
-prompt-injection or guardrail test, or a sandbox probe. Before such a run the lead copies
+Security work here means a run of an exploit or proof of concept, a scan that talks to a running
+system, fuzzing, a prompt-injection or guardrail test, or a sandbox probe. A static scan of image
+files, lockfiles or source code is ordinary work and needs no scope file. Before such a run the lead copies
 `.claude/team/security/scope-template.md` to `.claude/team/keep/T-<n>/scope.md` and fills it: the
 owner of the target, the user's approval with a date and their words in quote marks, the in-scope
 targets, permitted actions, the network boundary and stop conditions. The brief then carries a
