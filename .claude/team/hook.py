@@ -1045,7 +1045,7 @@ COLLEAGUE_WAIT = [
 ]
 NOT_COLLEAGUE = {"codex", "claude", "ci", "reviewer", "рев'юер", "рев’юер", "агент", "інженер", "ти", "you", "i", "я", "lead", "лід", "ніхто",
                  "nobody", "сервер", "server", "github", "gitlab", "jira", "slack", "dependabot", "vault", "opus", "sonnet", "haiku", "fable",
-                 "mythos", "бот", "bot", "api"}
+                 "бот", "bot", "api"}
 ITEM_CLOSED = re.compile(r"(?i)(?:від\s+тебе\s+(?:нічого|не\s+треба|не\s+потрібно)|нічого\s+(?:не\s+треба\s+|не\s+потрібно\s+)?від\s+тебе|"
                          r"nothing\s+(?:is\s+)?(?:needed\s+)?from\s+you|no\s+action\s+(?:is\s+)?needed\s+from\s+you)")
 WAKE_TOOLS = ("ScheduleWakeup", "CronCreate")

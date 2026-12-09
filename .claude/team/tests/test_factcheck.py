@@ -847,7 +847,7 @@ class SourceKindTest(Base):
 
     def test_slack_source(self):
         text = "Robin agreed to the window on 2027-03-05."
-        link = "https://example.slack.com/archives/D01ABCDEF23/p1795629085637781"
+        link = "https://example.slack.com/archives/D01ABCDEF23/p1700000000000000"
         r = self.passed(text, [claim("2027-03-05", link, "ok, 5th works", "slack")])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIsNone(self.draft(text))
