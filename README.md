@@ -245,13 +245,19 @@ launchd ──> schedule/run-ritual.sh ──> claude -p "/daily" | "/planning" 
   form of the same title and body closes it again. For other shapes, `factcheck pass <body file>
   --call <form> [--title "..."]` records the PASS on the exact text the gate will see, with the forms
   `jira-create`, `jira-edit`, `gh-pr-create`, `gh-pr-edit`, `gh-release-create` and `slack-draft`.
-  It prints the call it covers.
+  It prints the call it covers. The scanner also reads the text of a `<…>` span that is not
+  markup, each span alone: markup is a Slack form (`<@…>`, `<#…>`, `<!…>`, `<https://…|…>`,
+  `<mailto:…>`) or a tag name with zero or more attributes. So `Deploy <soon 3 pods>` holds the fact
+  `3 pods`, and `<custom-meter max="42">` holds none.
 - Fact-check sources: besides `primary`, a claim can have `"source_kind": "lead-output"` (the
-  absolute path of a raw command output that the lead saved under `.claude/team/keep/`; refused when
-  the file is outside that folder, holds the text under check, was written with Edit or Write, or
-  does not hold the observed line with the token's value) or `"source_kind": "slack"` (the
-  permalink of a Slack message; the gate checks only the link form). `team.py stats` counts the
-  three kinds apart in `factcheck_pass_sources`.
+  absolute path of a raw command output that the lead saved in the team `keep/` folder) or
+  `"source_kind": "slack"` (the permalink of a Slack message). `factcheck pass` refuses a
+  `lead-output` file that is outside that folder, is the file under check, holds the text under
+  check, or was written with Edit or Write. The `observed` text must be in the file as a whole value
+  (spaces and line ends count as one space) and must show the token's number; a number with an
+  exponent (`2e3`) does not. For `slack`, only the link form is checked. `team.py stats` counts PASS
+  records in `factcheck_pass_sources`: a PASS counts once for each of `lead-output` and `slack`
+  that its claims use, and as `primary` only when all its claims are primary.
 - Verdicts: when a `reviewer` or `codex` agent stops, the hook reads its verdict from the report.
   It reads every line in the first 600 characters that has the word "verdict" in its first 80
   characters: a fail on any of them makes the run FAIL, otherwise `NOT RUN` or `NOT COMPLETED`
@@ -262,14 +268,26 @@ launchd ──> schedule/run-ritual.sh ──> claude -p "/daily" | "/planning" 
   under a "Later" label and "Later from you: ..." lines do not count: a block with only such asks
   makes no item. A "Now", "Today" or "Urgent" label or another short label after them starts a
   part that counts again, and a "Status" or "Notes" heading ends the block. A block with at least
-  one current ask becomes an item that holds the full block text, later asks included. When the user's next prompt says a step is done ("done",
-  "approved", "sent", not as a question), the `UserPromptSubmit` hook adds the open asks of that
-  session and every waiting_user card to the lead's context, with the command that closes each card.
+  one current ask becomes an item that holds the full block text, later asks included.
+- Open items: the hook also splits the block into asks (an inline ask after the heading, a list
+  entry, a numbered line in bold or a paragraph, each with its continuation lines, deeper list
+  lines and fenced text) and keeps each ask as an open item until `team.py needs close <id>` or
+  `team.py needs close all`. Asks that are only later or negated are not items. An item that the
+  next block does not repeat stays in the "Needs you" item under "Still open from earlier turns",
+  newest first, at most 7 lines and one line with the number of the others. An item that was in more than 10
+  blocks, or in 2 or more blocks with its first block more than 24 hours old, becomes one
+  waiting_user card, and the lead gets one note about it on the next prompt. An item that was in
+  one block only closes with no card after 48 hours. When the user's next prompt says a step is
+  done ("done", "approved", "sent", not as a question), the `UserPromptSubmit` hook adds the open
+  items and every waiting_user card to the lead's context, with the command that closes each one.
 - Wake-up reminder: the `Stop` hook blocks the end of a lead turn once when the reply waits for
   somebody else and nothing will wake the lead: a "send the draft" item in the "What I need from
   you" block («відправ чернетку» in Ukrainian), or a line outside code blocks that waits for a named
-  colleague's answer ("Waiting for Robin's reply", «Чекаю на відповідь …»). Names of tools, services
-  and bots, a name with digits and a negated wait ("no longer waiting") do not count. When the hook
+  colleague's answer ("Waiting for Robin's reply", «Чекаю на відповідь Тараса»); the name starts
+  with a capital letter. A word from a fixed list (you, I, the lead, nobody, a reviewer, an
+  engineer or agent, a server, a bot, an API, the model names and Codex, Claude, CI, GitHub, GitLab,
+  Jira, Slack, Vault and Dependabot) or a word that starts with an entry of 4 or more letters, a name with
+  digits and a negated wait ("no longer waiting") do not count. Other tool names do count. When the hook
   can read the session transcript, a `ScheduleWakeup` or `CronCreate` in the same turn that did not
   fail and was not cancelled, or a recurring `CronCreate` job of the last 7 days that is still
   alive, lets the turn end. With no transcript, any `ScheduleWakeup` or `CronCreate` call of the turn
@@ -528,23 +546,51 @@ and accounts: the install adds `.claude/team/keep/` to the workspace `.gitignore
 
 ## Message hold trial (off by default)
 
-A SendMessage to a busy teammate arrives twice: the hook gives it as team chat on the next tool
-call, and Claude Code delivers it again when the teammate's turn ends. With `{"dm_hold": "on"}` in
-`.claude/team/config.json` (or `TEAM_DM_HOLD=on` for one process) the hook keeps only its own copy
-for a named teammate that is running and whose last tool call started less than 2 minutes ago: it
-records the message, delivers it on the next tool call or holds the teammate's stop to give it, and
-denies the native send with "delivered, this is not an error". An absent key or any value other
-than `on` (spaces around it and letter case do not matter) is `off`, and `off` handles a SendMessage as before (`tests/test_dm_off.py` compares the
-two). The change applies on the next tool call.
+A SendMessage to a teammate that is in the middle of its turn can arrive twice: the hook gives it
+as team chat on a later tool call of that teammate (the inbox has a size limit, so a long queue
+can push it one call further), and Claude Code delivers it again when the teammate's turn ends.
+With `{"dm_hold": "on"}` in `.claude/team/config.json` (or `TEAM_DM_HOLD=on` for one process) the
+hook keeps only its own copy when the target is a named teammate that is running, whose last tool
+call started less than 2 minutes ago, and whose handle is neither a lead name (`main`, `lead`,
+`team-lead`) nor the sender's own handle; a send with `notify_when_idle` goes the native way. The
+hook records the message, delivers it on the teammate's next tool call or holds the teammate's
+stop to give it, and denies the native send with "delivered, this is not an error". An absent key
+or any value other than `on` (spaces around it and letter case do not matter) is `off`, and `off`
+handles a new SendMessage as before (`tests/test_dm_off.py` compares the two). The change applies on
+the next tool call.
+
+When the hook cannot confirm that a held message reached the teammate (it stopped, or it made no
+tool call for 2 minutes after the message), it posts a `blocker` from `team-harness` with "the held
+message … did not reach …" and the text to the lead, and the same blocker to a teammate sender.
+Sending it again goes the native way. The check runs on the hook events of the sender and of the
+lead, and at once when the teammate stops with the message unread. A message held while the trial
+was on is still delivered after the key goes off, or bounced the same way.
 
 Known limits while it is on:
 
-- A changed message under a tool call id that was already merged into an earlier message is lost:
-  the hook returns the first message and blocks the native send.
-- If the output of a held stop fails, a retry can mark the teammate done with the message unread.
-- A teammate whose handle is a lead name (`main`, `lead`, `team-lead`) and who gets a message by its
-  agent id never sees the held copy.
-- If the sender's output pipe breaks after the record, the teammate gets the message twice.
+- When the teammate dies without its stop hook (a timeout or a kill) and the lead has no hook event
+  for a while, the held message waits for the next event of the lead.
+- After a bounce and a resend, the target can get the text two times.
+- A bounce that the end of the lead's turn showed comes once more with the lead's next tool call,
+  and a team chat post that quotes the bounce's `[team chat #N]` makes the end of the turn count it
+  as shown.
+
+## Known limits of open items and the fact scanner
+
+- A "Later:" group inside the block is not an item: the user sees it only in that block.
+- A plain line right after a list item joins that item. When it quotes words such as "send
+  draft", the end of the turn gets one false wake-up reminder, and the retry ends the turn.
+- A line such as "No action needed for X." in the block is read as negated and is not an item.
+- Two asks that differ only by spaces inside inline code are one item, and so are an inline ask and
+  a list entry with the same text. A later ask that starts with the text of a current ask is an
+  item too.
+- After `team.py needs close`, the dashboard shows the last block until the next end of the lead's
+  turn or the next prompt. `team.py needs` and the done-word reminder show the closed state at once.
+- A span that starts with `<#`, `<@` or `<!` is a Slack form, so `<# of replicas: 42>` holds no fact.
+  A quote mark more than 2000 characters after `<` does not move the end of the span.
+- Inside a span, the number of a pull request in a second repository (`acme/b#42`) is dropped when
+  the text also has the URL of pull request 42 in another repository.
+- An exponent in lead output is refused also when its value is the same number (`42e0` for `42`).
 
 ## CLI
 
@@ -558,6 +604,7 @@ T task show|note T-n ...
 T say|ask|answer|decision|blocker|handoff|report --as <handle> [--to <handle|role|all>] [--task T-n] "text"
 T feed [-n 40] [--all]                   recent chat and events
 T needs [--session S] [--all] [--width 200]   open "Needs you" items: unanswered asks and waiting_user cards
+T needs close <id>...|all [--session S|--all]   close open items of the current session
 T read <id>...                           a message in full
 T who                                    running agents and the files they hold
 T release [--path P] [--force]           drop your file claims
