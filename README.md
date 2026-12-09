@@ -269,10 +269,13 @@ launchd ──> schedule/run-ritual.sh ──> claude -p "/daily" | "/planning" 
   somebody else and nothing will wake the lead: a "send the draft" item in the "What I need from
   you" block («відправ чернетку» in Ukrainian), or a line outside code blocks that waits for a named
   colleague's answer ("Waiting for Robin's reply", «Чекаю на відповідь …»). Names of tools, services
-  and bots, a name with digits and a negated wait ("no longer waiting") do not count. A
-  `ScheduleWakeup` or `CronCreate` in the same turn that did not fail and was not cancelled, or a
-  recurring `CronCreate` job of the last 7 days that is still alive, lets the turn end. Ritual runs
-  and subagents are not held. The reminder text names the item in Ukrainian.
+  and bots, a name with digits and a negated wait ("no longer waiting") do not count. When the hook
+  can read the session transcript, a `ScheduleWakeup` or `CronCreate` in the same turn that did not
+  fail and was not cancelled, or a recurring `CronCreate` job of the last 7 days that is still
+  alive, lets the turn end. With no transcript, any `ScheduleWakeup` or `CronCreate` call of the turn
+  and any recurring `CronCreate` job the hook recorded keep the reminder quiet. Ritual runs and
+  subagents are not held. The reminder names a draft item as «відправ чернетку» and quotes a wait
+  for a colleague as the reply wrote it.
 - Security scope gate: see [Security scope gate](#security-scope-gate).
 - Dashboard: `dashboard/server.py` listens on 127.0.0.1 only and accepts only its own host names.
   Every `GET` endpoint reads the database without writing to it. The one write endpoint is

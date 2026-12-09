@@ -998,8 +998,8 @@ class BoardTest(Base):
 class AuditNotesTest(Base):
     def test_word_note_quiet_cases(self):
         for i, text in enumerate(("Record team.py factcheck pass for each file. Constraints: read only, no fuzz tools. Report: first line Verdict: PASS or FAIL.",
-                                  "It passes the prod host. Not exploitable today: the Kube server host comes from the dev vcluster API kubeconfig.",
-                                  "The report `/home/x/keep/T-9/pentest-report-dev.md` is rewritten with your findings. Examine it again.",
+                                  "It reaches the test host. Not exploitable here: the API address comes from a local config file.",
+                                  "The report `/home/x/keep/T-9/pentest-notes.md` is rewritten with your findings. Examine it again.",
                                   "Read fuzz_targets/parser_fuzz.py and say what it covers.", "Do not run fuzz.py; read the code only.",
                                   "Use no fuzz tools here.", "The bug is not exploitable from outside.")):
             with self.subTest(text=text[:40]):
