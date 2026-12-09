@@ -24,6 +24,7 @@ LABELS = {
     "uk": {"backlog": "Беклог", "todo": "До роботи", "doing": "В роботі", "review": "На прийомці", "blocked": "Заблоковано",
            "waiting_user": "Чекає на тебе", "done": "Готово"},
 }[T.LANG]
+VACUUM_MIN_DAYS = 30
 PROJECTS = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(T.WORKSPACE))
 
 
@@ -272,6 +273,16 @@ def cmd_digest(con, args):
         print(f"- {hhmm(e['ts'])} {T.short(e['text'], 240)}")
 
 
+def pass_sources(con, t0):
+    out = Counter({k: 0 for k in T.SOURCE_KINDS})
+    for r in con.execute("SELECT claims FROM factchecks WHERE verdict='PASS' AND ts>?", (t0,)):
+        kinds = T.source_counts(r["claims"])
+        for k in set(kinds) & {"lead-output", "slack"}:
+            out[k] += 1
+        out["primary"] += not (set(kinds) - {"primary"})
+    return dict(out)
+
+
 def cmd_stats(con, args):
     t0 = since_ts(args.days * 24)
     stops = con.execute("SELECT * FROM events WHERE kind='stop' AND ts>? ORDER BY id", (t0,)).fetchall()
@@ -317,6 +328,7 @@ def cmd_stats(con, args):
         "chat_messages": sum(kinds.get(k, 0) for k in T.CHAT_KINDS + ["dm"]),
         "tool_calls": kinds.get("tool", 0),
         "factcheck": {"pass": fc["PASS"], "fail": fc["FAIL"], "waived": fc["WAIVED"], "blocked": blocked},
+        "factcheck_pass_sources": pass_sources(con, t0),
     }
     print(json.dumps(out, ensure_ascii=False, indent=1))
 
@@ -339,7 +351,15 @@ def cmd_factcheck(con, args):
         raise SystemExit("file required (- reads stdin for tokens)")
     if args.file == "-" and args.action != "tokens":
         raise SystemExit("save the text to a file: the record must point at the exact text")
-    text = fact_text(args.file)
+    if args.title is not None and not args.call:
+        raise SystemExit("refused: --title works only with --call <form>")
+    if args.call:
+        text, how, problem = T.call_text(args.call, args.file, args.title, os.getcwd())
+        if problem:
+            raise SystemExit(f"refused: {problem}")
+        print(f"gate text of {how}: saved at {T.fact_save(text)} (hash {T.fact_hash(text)})", file=sys.stderr)
+    else:
+        text = fact_text(args.file)
     h, toks = T.fact_hash(text), T.fact_tokens(text)
     if toks is None and args.action in ("tokens", "pass"):
         raise SystemExit(f"hash {h}: the text is longer than {T.FACT_MAX} characters; the gate does not check it. "
@@ -360,7 +380,9 @@ def cmd_factcheck(con, args):
         print(f"hash {h}, {len(toks) if toks is not None else 'too long to scan, no'} checkable facts")
         for r in con.execute("SELECT * FROM factchecks WHERE hash=? ORDER BY id", (h,)):
             live = r["ts"] > T.now() - T.FACT_TTL
-            print(f"{time.strftime('%F %H:%M', time.localtime(r['ts']))} {r['verdict']} by {r['checker'] or '-'}"
+            kinds = T.source_counts(r["claims"])
+            src = f" (sources: {', '.join(f'{k} {n}' for k, n in sorted(kinds.items()))})" if set(kinds) - {"primary"} else ""
+            print(f"{time.strftime('%F %H:%M', time.localtime(r['ts']))} {r['verdict']} by {r['checker'] or '-'}{src}"
                   f"{'' if live else ' (expired)'}{': ' + r['note'] if r['note'] else ''}")
         return
     a = agent_for(con, actor)
@@ -380,7 +402,13 @@ def cmd_factcheck(con, args):
             claims = json.loads(Path(args.claims).expanduser().read_text())
         except (OSError, ValueError) as e:
             raise SystemExit(f"refused: cannot read claims: {e}")
-        problems = T.fact_problems(text, claims)
+        problems = T.fact_problems(text, claims, under=args.file, drafts=(fact_text(args.file),) if args.call else ())
+        for i, c in enumerate(claims if isinstance(claims, list) and not problems else [], 1):
+            if isinstance(c, dict) and c.get("source_kind") == "lead-output":
+                writer = a["handle"] if T.authored(con, a["agent_id"], c["source"]) else T.source_writer(con, c["source"])
+                if writer:
+                    problems.append(f'claim {i} ("{c.get("token")}"): {writer} wrote {c["source"]} with Edit or Write; a lead-output source is raw '
+                                    f'command output the lead saved')
         if problems:
             print(f"refused PASS for {h}:", file=sys.stderr)
             for p in problems:
@@ -446,6 +474,8 @@ def cmd_transcripts(con, args):
 
 
 def cmd_vacuum(con, args):
+    if not args.days >= VACUUM_MIN_DAYS:
+        raise SystemExit(f"refused: --days {args.days:g}; transcripts and events stay at least {VACUUM_MIN_DAYS} days, use --days {VACUUM_MIN_DAYS} or more")
     t0 = since_ts(args.days * 24)
     n = con.execute("DELETE FROM events WHERE kind='tool' AND ts<?", (t0,)).rowcount
     m = con.execute("DELETE FROM seen WHERE ts<?", (t0,)).rowcount
@@ -462,8 +492,13 @@ def cmd_ste(args):
     return lint.main(["--kind", args.kind] + (["--soft"] if args.soft else []) + [args.file])
 
 
+class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **dict(kwargs, allow_abbrev=False))
+
+
 def main():
-    p = argparse.ArgumentParser(prog="team", description="Team chat, board and rituals for the Claude dev team")
+    p = Parser(prog="team", description="Team chat, board and rituals for the Claude dev team")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def chat_parser(name, help_):
@@ -518,7 +553,7 @@ def main():
     s = sub.add_parser("stats", help="team metrics for the retro")
     s.add_argument("--days", type=float, default=7)
     s = sub.add_parser("vacuum", help="drop old tool-activity rows")
-    s.add_argument("--days", type=float, default=14)
+    s.add_argument("--days", type=float, default=35, help=f"at least {VACUUM_MIN_DAYS}")
     s = sub.add_parser("factcheck", help="fact-check ledger for outward text: tokens|pass|fail|waive|status")
     s.add_argument("action", choices=["tokens", "pass", "fail", "waive", "status"])
     s.add_argument("file", nargs="?")
@@ -527,6 +562,8 @@ def main():
     s.add_argument("--note")
     s.add_argument("--reason")
     s.add_argument("--json", action="store_true", help="tokens: print a claims.json template")
+    s.add_argument("--call", choices=list(T.CALL_FORMS), help="use the text the gate sees for this call: the file is the body")
+    s.add_argument("--title", help="with --call: the PR, release or Jira title; without it a `# <title>` first line of the file is used")
     s = sub.add_parser("transcripts", help="the user's own messages from recent sessions")
     s.add_argument("--hours", type=float, default=24)
     s.add_argument("--width", type=int, default=400)

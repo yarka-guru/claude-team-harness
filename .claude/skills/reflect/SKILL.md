@@ -9,7 +9,7 @@ Sleep is when the day's experience becomes durable knowledge and noise is droppe
 
 `T` below means `python3 .claude/team/team.py`, run from the workspace root. Memory lives in `~/.claude/projects/<workspace-slug>/memory/` (index `MEMORY.md`; the slug is the workspace's absolute path with every non-alphanumeric character replaced by `-`); the knowledge base in `.claude/knowledge/`.
 
-1. Replay the day: `T transcripts --hours 24 --width 500`, `T digest --hours 24`, today's daily note.
+1. Replay the day: `T transcripts --hours 24 --width 500`, `T digest --hours 24`, today's daily note. The window starts at the previous reflect note, not 24 hours ago: on a Monday, or after a skipped evening, raise `--hours` to reach it (a Monday replay of 24 hours was empty while the user's messages of the weekend had never been reflected). `transcripts` prints only the user's messages; for each correction read the lead's reply before it in the session file.
 2. Extract, each item with its evidence (session and time):
    - A user correction or a stated preference becomes a memory, following the memory rules: one fact per file, frontmatter, `**Why:**` and `**How to apply:**`, a one-line pointer in `MEMORY.md`. Read the existing memories first and update the one that covers it instead of adding a duplicate.
    - A problem solved today that the knowledge base lacks becomes an entry in `.claude/knowledge/` with frontmatter (skill `kb`); then run `python3 .claude/skills/kb/kb.py`.

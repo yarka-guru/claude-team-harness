@@ -995,5 +995,59 @@ class BoardTest(Base):
         self.assertIsNone(S.task_detail(other)["task"]["security"])
 
 
+class AuditNotesTest(Base):
+    def test_word_note_quiet_cases(self):
+        for i, text in enumerate(("Record team.py factcheck pass for each file. Constraints: read only, no fuzz tools. Report: first line Verdict: PASS or FAIL.",
+                                  "It reaches the test host. Not exploitable here: the API address comes from a local config file.",
+                                  "The report `/home/x/keep/T-9/pentest-notes.md` is rewritten with your findings. Examine it again.",
+                                  "Read fuzz_targets/parser_fuzz.py and say what it covers.", "Do not run fuzz.py; read the code only.",
+                                  "Use no fuzz tools here.", "The bug is not exploitable from outside.")):
+            with self.subTest(text=text[:40]):
+                self.reset()
+                self.assertEqual(self.note(self.send(text)), "")
+                self.assertEqual(self.events(), [])
+
+    def test_word_note_true_requests(self):
+        for i, text in enumerate(("Run a fuzz test of the parser on the stand.", "Write a PoC for the bug. Constraints: localhost only.",
+                                  "Constraints: read only. Report: run the exploit on localhost and report.", "Pentest the dev stand.",
+                                  "Run fuzz.py against localhost:8080 with the fuzz harness.", "There are no blockers, so start the pentest now.",
+                                  "Check that no service breaks during the fuzz run.", "Do not skip the security audit.",
+                                  "Do not run a fuzz test before the review, run it after.", "Without a PoC the finding stays open, so write one.",
+                                  "Run fuzz.py against the dev stand for 10 minutes.", "Run ./exploit.sh on the local stand and report.",
+                                  "Run tools/fuzz/run.sh against the stand.", "Goal: confirm the bug. Constraints: run the exploit only on localhost.",
+                                  "Never skip the fuzz step on the stand.", "Repair F1. Run your fuzz.py and the render comparison again.",
+                                  "Perform a security audit/review.", "Do the pentest/fuzz pass of the stand.",
+                                  "python3 exploit.py --target dev-stand", "bash scripts/pentest.sh dev")):
+            with self.subTest(text=text[:40]):
+                self.reset()
+                self.assertIn("security: the text asks for security work", self.note(self.send(text)))
+
+    def test_write_note_quiet_cases(self):
+        self.write_scope(scope())
+        k = str(self.keep)
+        for cmd in (f"cat {k}/T-7/scope.md 2>/dev/null", f"grep Approved {k}/T-7/scope.md >/dev/null && echo ok", f"cat {k}/T-7/scope.md 2>&1 | head",
+                    f"ls {k}/T-7/scope.md >&2", f"cat {k}/T-7/scope.md &>/dev/null",
+                    f"python3 ~/x/team.py say --as software-engineer#eng1 'checked the card' ; cat {k}/T-7/scope.md",
+                    f"cat {k}/T-7/scope.md; python3 -c 'print(1)'", f"head {k}/T-7/scope.md && node -e 1"):
+            with self.subTest(cmd=cmd[:60]):
+                self.reset()
+                self.assertEqual(self.note(self.run_hook("Bash", {"command": cmd}, "eng1")), "")
+                self.assertEqual(self.events(), [])
+
+    def test_write_note_true_writes(self):
+        self.write_scope(scope())
+        k = str(self.keep)
+        for cmd in (f"python3 -c 'open(\"{k}/T-7/scope.md\", \"w\")'", f"python3 - <<'EOF'\nopen('{k}/T-7/scope.md', 'w').write('x')\nEOF",
+                    f"echo x 2> {k}/T-7/scope.md", f"printf x > {k}/T-7/scope.md", f"cat {k}/T-7/scope.md 2>/dev/null > {k}/T-7/scope.md.new",
+                    f"ls ; perl -pi -e s/a/b/ {k}/T-7/scope.md", f"cd {k}/T-7/ && python3 -c 'open(\"scope.md\", \"w\").close()'",
+                    f"cd {k}/T-7/ ; python3 fix.py && cat scope.md", f"F={k}/T-7/scope.md; echo x 1> \"$F\"",
+                    f"F={k}/T-7/scope.md; python3 -c \"import sys; open(sys.argv[1],'w')\" \"$F\"",
+                    f"cd {k}/T-7 && python3 -c \"open('scope.md','w').write('x')\"", f"F={k}/T-7/scope.md; echo hello 2>\"$F\"",
+                    f"cat {k}/T-7/scope.md 2>err.log"):
+            with self.subTest(cmd=cmd[:60]):
+                self.reset()
+                self.assertIn("Only the lead writes the scope file", self.note(self.run_hook("Bash", {"command": cmd}, "eng1")))
+
+
 if __name__ == "__main__":
     unittest.main()

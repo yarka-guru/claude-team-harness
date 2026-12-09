@@ -65,6 +65,11 @@ def ste_mode():
     return mode if mode in STE_MODES else "off"
 
 
+def dm_hold_mode():
+    mode = os.environ.get("TEAM_DM_HOLD") or config_value("dm_hold")
+    return "on" if isinstance(mode, str) and mode.strip().lower() == "on" else "off"
+
+
 def security_mode():
     mode = os.environ.get("TEAM_SECURITY") or config_value("security")
     mode = mode.strip().lower() if isinstance(mode, str) else ""
@@ -80,6 +85,9 @@ TEXT = {
     "guard.security_error": ("security gate: error in {fn}, the call went through unchecked",
                              "безпековий гейт: помилка в {fn}, виклик пропущено без перевірки"),
     "guard.asks_error": ("open-asks reminder: error in {fn}, no reminder this time", "нагадування про «Потрібен ти»: помилка в {fn}, цього разу без нагадування"),
+    "guard.dm_error": ("DM delivery: error in {fn}, the message went the native way", "доставка DM: помилка в {fn}, повідомлення пішло штатним шляхом"),
+    "guard.wakeup_error": ("wake-up reminder: error in {fn}, no reminder this time", "нагадування про будильник: помилка в {fn}, цього разу без нагадування"),
+    "guard.wakeup": ("wake-up reminder: the turn ended with {what} and no wake-up", "нагадування про будильник: хід закінчився з {what} без будильника"),
     "guard.waived": ("fact-check: the lead waived {h} — {reason}", "фактчек: лід пропустив перевірку {h} — {reason}"),
     "guard.git": ("{wt} ({branch}): git operation blocked — {names} editing here", "{wt} ({branch}): заблоковано git-операцію — тут редагує {names}"),
     "conflict": ("{path} — held by {holder} since {since}", "{path} — тримає {holder} з {since}"),
@@ -1027,7 +1035,71 @@ def fact_calendar(text, ref=None):
     return list(dict.fromkeys(problems))[:20]
 
 
-def fact_problems(text, claims, ref=None):
+def value_in(value, text):
+    return bool(value) and re.search(r"(?<![^\W_])(?<!\d[.,])" + re.escape(value) + r"(?![^\W_])(?![.,]\d)", text) is not None
+
+
+def observed_in(observed, text):
+    lead = r"(?<![\d.,])(?<!(?<!\w)[-−])" if observed[:1].isdigit() else ""
+    return bool(observed) and re.search(r"(?<![^\W_])(?<!\d[.,])" + lead + re.escape(observed) + r"(?![^\W_])(?![.,]\d)", text) is not None
+
+
+def number_in(value, text):
+    sign = "" if value[:1] in "-−" else r"(?<!(?<!\w)[-−])"
+    return re.search(r"(?<![\d.,])(?<!\d[.,])" + sign + r"0*" + re.escape(value) + r"(?!\d)(?![.,]\d)", text) is not None
+
+
+def source_problem(c, checked=(), under=None):
+    kind, source = c.get("source_kind"), str(c.get("source") or "").strip()
+    if kind == "lead-output":
+        c["source"] = source
+        p = Path(source).expanduser()
+        if not p.is_absolute():
+            return "a lead-output source is the absolute path of the file with the lead's raw output"
+        if not p.resolve().is_relative_to(KEEP.resolve()):
+            return f"{p} is not in the team keep/ folder {KEEP}: the lead saves raw output under keep/T-<n>/"
+        if under and p.resolve() == Path(under).expanduser().resolve():
+            return f"{p} is the file under check, not raw command output"
+        text, problem = read_body(str(p), None)
+        if problem:
+            return problem
+        c["source_hash"] = fact_hash(text)
+        raw = norm(text).casefold()
+        if any(norm(t) and norm(t).casefold() in raw for t in checked):
+            return f"{p} holds the text under check, so it is a draft, not raw command output"
+        observed = norm(c.get("observed")).casefold()
+        if not observed_in(observed, raw):
+            return f"observed is not in {p}: copy the line of the file that shows the fact"
+        token = norm(c.get("token")).casefold()
+        values = re.findall(r"(?:(?<!\w)[-−])?\d+(?:[.,:]\d+)*", token)
+        if not (all(number_in(v, observed) for v in values) if values else value_in(token, observed)):
+            return f"observed does not show the value of \"{c.get('token')}\": copy the line of {p} that holds it"
+    if kind == "slack" and not SLACK_LINK.fullmatch(source):
+        return "a slack source is the Slack permalink of the message you read (https://<workspace>.slack.com/archives/<channel>/p<ts>)"
+    return None
+
+
+def source_writer(con, path):
+    p = Path(path).expanduser().resolve()
+    marks = ",".join("?" * len(EDIT_TOOLS))
+    for r in con.execute(f"SELECT actor, text FROM events WHERE kind='tool' AND target IN ({marks}) ORDER BY id DESC", tuple(sorted(EDIT_TOOLS))):
+        try:
+            if Path(r["text"]).expanduser().resolve() == p:
+                return r["actor"]
+        except Exception:
+            pass
+    return None
+
+
+def source_counts(claims):
+    try:
+        kinds = [c.get("source_kind") for c in json.loads(claims or "[]") if isinstance(c, dict)]
+    except ValueError:
+        return Counter()
+    return Counter(k for k in kinds if isinstance(k, str))
+
+
+def fact_problems(text, claims, ref=None, under=None, drafts=()):
     if not isinstance(claims, list):
         return ["claims must be a JSON list of objects, one per fact"]
     facts = {t["text"].casefold(): t for t in fact_tokens(text) or []}
@@ -1043,9 +1115,14 @@ def fact_problems(text, claims, ref=None):
         for k in ("source", "observed"):
             if not norm(c.get(k)):
                 problems.append(f'claim {i} ("{tok}"): empty {k}')
-        if c.get("source_kind") != "primary":
+        if c.get("source_kind") not in SOURCE_KINDS:
             problems.append(f'claim {i} ("{tok}"): source_kind is {json.dumps(c.get("source_kind"))}; only primary sources count '
-                            f'(live system, gh/Jira read, deployed values at the merged commit, calendar computation)')
+                            f'(live system, gh/Jira read, deployed values at the merged commit, calendar computation), '
+                            f'"lead-output" with the path of the lead\'s raw output file, or "slack" with the permalink of a message you read')
+        else:
+            p = source_problem(c, (text, *drafts), under)
+            if p:
+                problems.append(f'claim {i} ("{tok}"): {p}')
         if len(problems) == bad:
             covered.add(tok.casefold())
     for key, t in facts.items():
@@ -1062,9 +1139,13 @@ def fact_record(con, text, verdict, checker, checker_type=None, agent_id=None, s
     return h
 
 
-def fact_ok(con, text, agent_id):
-    r = con.execute("SELECT * FROM factchecks WHERE hash=? AND ts>? ORDER BY id DESC LIMIT 1", (fact_hash(text), now() - FACT_TTL)).fetchone()
-    return bool(r) and (r["verdict"] == "WAIVED" or (r["verdict"] == "PASS" and r["agent_id"] != agent_id))
+def fact_last(con, text):
+    return con.execute("SELECT * FROM factchecks WHERE hash=? AND ts>? ORDER BY id DESC LIMIT 1", (fact_hash(text), now() - FACT_TTL)).fetchone()
+
+
+def fact_ok(con, text, agent_id, after=0):
+    r = fact_last(con, text)
+    return bool(r) and r["id"] > after and (r["verdict"] == "WAIVED" or (r["verdict"] == "PASS" and r["agent_id"] != agent_id))
 
 
 def fact_save(text):
@@ -1177,6 +1258,19 @@ GATED_MCP = {
 }
 STRUCT_KEYS = {"type", "attrs", "marks", "version", "id", "accountId", "localId", "self", "key", "labels", "components", "priority", "issuetype",
                "parent", "assignee", "reporter", "project", "edit_type", "section_id", "fixVersions", "versions"}
+TITLE_KEYS = {"--title", "-t", "summary", "title"}
+TITLE_FORMS = ("# ", "**Title:** ", "Title: ")
+TITLE_LINE = re.compile(r"^\s*(?:#{1,6}\s+|\*\*(?:title|summary):\*\*\s*|(?:title|summary):\s+)(?P<t>\S.*?)\s*$", re.I)
+CALL_FORMS = {
+    "jira-create": ("mcp", "createJiraIssue", True),
+    "jira-edit": ("mcp", "editJiraIssue", False),
+    "slack-draft": ("mcp", "slack_send_message_draft", None),
+    "gh-pr-create": ("gh", "pr create", True),
+    "gh-pr-edit": ("gh", "pr edit 1", False),
+    "gh-release-create": ("gh", "release create v0", False),
+}
+SOURCE_KINDS = ("primary", "lead-output", "slack")
+SLACK_LINK = re.compile(r"https://[\w.-]+\.slack\.com/archives/[A-Z0-9]+/p\d{10,}(?:\?\S*)?")
 
 
 def unwrap(seg):
@@ -1257,7 +1351,11 @@ def mcp_outward(tool, ti):
     name = tool.rsplit("__", 1)[-1]
     if not tool.startswith("mcp__") or name not in GATED_MCP:
         return None
-    fields = [(key, t) for key in GATED_MCP[name] for t in strings(ti.get(key))]
+    fields = []
+    for key in GATED_MCP[name]:
+        v = ti.get(key)
+        pairs = [(k, x) for k, x in v.items() if k not in STRUCT_KEYS] if isinstance(v, dict) else [(key, v)]
+        fields += [(k, t) for k, x in pairs for t in strings(x)]
     return [(name, [f for f in fields if f[1].strip()], None)]
 
 
@@ -1438,10 +1536,66 @@ def gh_outward(cmd, cwd, words):
     return out or None
 
 
+def split_title(text):
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip():
+            m = TITLE_LINE.match(line)
+            return (m.group("t"), "\n".join(lines[i + 1:])) if m else (None, text)
+    return None, text
+
+
+def call_text(form, path, title=None, cwd=None):
+    if form not in CALL_FORMS:
+        return None, None, f"unknown --call {form}: use one of {', '.join(CALL_FORMS)}"
+    kind, name, needs = CALL_FORMS[form]
+    if needs is None and title is not None:
+        return None, None, f"{form} has no title: drop --title"
+    body, problem = read_body(str(path), cwd)
+    if problem:
+        return None, None, problem
+    split = title is None and needs
+    if split:
+        title, body = split_title(body)
+        if title is None:
+            return None, None, f"{form} needs a title: give --title \"...\", or start the file with a `# <title>` line"
+    rest = "the file after its title line" if split else "the whole file"
+    if kind == "gh":
+        flag = "--notes-file" if name.startswith("release") else "--body-file"
+        fields = ([("--title", title)] if title is not None else []) + [(flag, body)]
+        how = f"gh {name.split()[0]} {name.split()[1]}" + (f" --title {shlex.quote(title)}" if title is not None else "") + f" {flag} <{rest}>"
+    else:
+        ti = ({"summary": title, "description": body} if name == "createJiraIssue" else
+              {"fields": dict(([("summary", title)] if title is not None else []) + [("description", body)])} if name == "editJiraIssue" else
+              {"message": body})
+        fields = mcp_outward(f"mcp__call__{name}", ti)[0][1]
+        how = f"{name} with " + (f"summary {json.dumps(title, ensure_ascii=False)} before " if title is not None else "") + f"{'message' if name.startswith('slack') else 'description'} = {rest}"
+    return "\n".join(t for _, t in fields), how, None
+
+
 def fact_block(con, me, what, reason, data):
     emit(con, "guard", me["handle"], short(msg("guard.fact", what=what, reason=reason), 300), session=me["session"], agent_id=me["agent_id"],
            actor_type=me["type"], target=what, task=me.get("task"), data={"gate": "factcheck", **data})
     return reason
+
+
+def titled_texts(fields):
+    i = next((i for i, (key, _) in enumerate(fields) if key in TITLE_KEYS), None)
+    if i is None or len(fields) < 2:
+        return [], None
+    body = "\n".join(t for j, (_, t) in enumerate(fields) if j != i)
+    return [f"{form}{fields[i][1]}\n{body}" for form in TITLE_FORMS], body
+
+
+def titled_ok(con, fields, agent_id, after=0):
+    return any(fact_ok(con, t, agent_id, after) for t in titled_texts(fields)[0])
+
+
+def fact_failed(con, texts):
+    hashes = sorted({fact_hash(t) for t in texts if t})
+    marks = ",".join("?" * len(hashes))
+    return con.execute(f"SELECT COALESCE(MAX(id),0) FROM factchecks WHERE hash IN ({marks}) AND verdict='FAIL' AND ts>?",
+                       (*hashes, now() - FACT_TTL)).fetchone()[0] if hashes else 0
 
 
 def fact_gate(con, me, tool, found):
@@ -1464,7 +1618,10 @@ def fact_gate(con, me, tool, found):
         if not toks:
             continue
         parts = [t for _, t in fields if fact_tokens(t)]
-        if fact_ok(con, text, me["agent_id"]) or (parts and all(fact_ok(con, t, me["agent_id"]) for t in parts)):
+        drafts, body = titled_texts(fields)
+        failed = fact_failed(con, [text, *(t for _, t in fields), *drafts, body])
+        if (fact_ok(con, text, me["agent_id"], failed) or (parts and all(fact_ok(con, t, me["agent_id"], failed) for t in parts))
+                or titled_ok(con, fields, me["agent_id"], failed)):
             continue
         path = fact_save(text)
         shown = ", ".join(f'{t["kind"]} "{t["text"]}"' for t in toks[:15]) + (f" and {len(toks) - 15} more" if len(toks) > 15 else "")
@@ -1523,7 +1680,7 @@ def fact_cli(con, me, cmd, cwd, words):
                 who = rest[i + 1] if i + 1 < len(rest) else ""
             elif t.startswith("--as="):
                 who = t[5:]
-            elif path is None and not t.startswith("-") and rest[i - 1] not in ("--as", "--claims", "--note", "--reason"):
+            elif path is None and not t.startswith("-") and rest[i - 1] not in ("--as", "--claims", "--note", "--reason", "--call", "--title"):
                 path = t
         if verb == "waive":
             if not me["lead"]:
@@ -1686,7 +1843,8 @@ def ste_check(con, me, tool, kind, text):
 
 
 GATE_ERRORS = {"factcheck": ("factcheck-errors.log", "guard.fact_error"), "security": ("security-errors.log", "guard.security_error"),
-               "asks": ("hook-errors.log", "guard.asks_error")}
+               "asks": ("hook-errors.log", "guard.asks_error"), "dm": ("hook-errors.log", "guard.dm_error"),
+               "wakeup": ("hook-errors.log", "guard.wakeup_error")}
 
 
 def fail_open(con, me, fn, *args, gate="factcheck"):
@@ -1717,6 +1875,13 @@ SECURITY_WORDS = re.compile(r"(?i)(?<!\w)(?:exploit\w*|proof[ -]{1,2}of[ -]{1,2}
 PART_HEAD = re.compile(r"^[ \t]{0,8}(?:#{1,6}[ \t]{1,4}(?P<h>[^\n]{1,200}?)[ \t#:]{0,20}$|"
                        r"[*_]{0,3}(?P<k>[A-Za-z][A-Za-z /-]{0,40}?)[*_]{0,3}[ \t]{0,4}[*_]{0,3}:)")
 QUIET_PARTS = {"out of scope", "constraints"}
+RUN_VERB = r"(?:run|runs|execute|exec|start|launch|invoke|use|python[\d.]*|bash|sh|zsh|node|perl|ruby)"
+INLINE_PART = re.compile(r"(?i)(?<=[.;!?])[ \t]+(?=(?:goal|scope|inputs|procedure|report|security scope)[ \t]*:)")
+WORD_NEGATED = re.compile(r"(?i)(?<!\w)(?:no|not|non|without|never|nothing|don['’]t|doesn['’]t|isn['’]t|aren['’]t|без|не|ні)[ \t]+"
+                          r"(?:" + RUN_VERB + r"[ \t]+)?$")
+FILE_WORD = re.compile(r"\.\w{1,5}$")
+REPORT_FILE = re.compile(r"(?i)\.(?:md|txt|log|json|csv|html|pdf)$")
+RUN_BEFORE = re.compile(r"(?i)(?<!\w)" + RUN_VERB + r"[ \t]+(?:[^\s.,;:!?]+[ \t]+)?$")
 SCOPE_ITEM = re.compile(r"^[ \t]*(?:[-*+]|\d{1,3}[.)])(?:[ \t]+(.*))?$")
 SCOPE_EMPTY = {"none", "tbd", "todo", "na", "unknown", "tobedecided", "tobedefined"}
 SCOPE_KEYED = re.compile(r"^([^:=—–]{1,40}?)[ \t]*(?:[:=—–]|[ \t]-[ \t])[ \t]*(.*)$")
@@ -1728,9 +1893,12 @@ SCOPE_REFUSED = re.compile(r"(?i)^(?:no|nope|nah|not|not[ \t]{1,4}yet|pending|la
                            r"поки[ \t]{1,4}ні|не|пізніше|потім|згодом|зачекай|don['’]?t|do[ \t]{1,4}not)(?!\w)|"
                            r"^(?:відмов|declin|refus|reject|stop|заборон)")
 SCOPE_OWNER = re.compile(r"(?i)^(?:the user|employer, local copy)(?:$|[ \t]{0,4}[.,;:(\-–—])")
-BASH_SCOPE = re.compile(r"keep/{1,8}t-\d+/")
-BASH_WRITE = re.compile(r">|(?<![\w.-])(?:cp|mv|tee|rm|ln|dd|install|touch|truncate|chmod|python[\d.]*|perl|ruby|node)(?![\w-])|"
+BASH_SCOPE = re.compile(r"keep/{1,8}t-\d+(?!\d)")
+BASH_WRITE = re.compile(r">|(?<![\w.-])(?:cp|mv|tee|rm|ln|dd|install|touch|truncate|chmod)(?![\w-])|"
                         r"(?<![\w.-])sed(?:[ \t]{1,8}-[a-z]{1,8})*[ \t]{1,8}-[a-z]{0,8}i")
+BASH_INTERP = re.compile(r"(?<![\w.-])(?:python[\d.]*|perl|ruby|node)(?![\w-])")
+CD_SCOPE = re.compile(r"(?:^|[;&|(\n])[ \t]*(?:builtin[ \t]+)?(?:cd|pushd)[ \t]+[^;&|\n]*keep/{1,8}t-\d+")
+QUIET_REDIRECT = re.compile(r"&>>?[ \t]*/dev/null(?![\w/])|\d*>>?[ \t]*/dev/null(?![\w/])|\d*>&[ \t]*\d+")
 
 
 def scope_lines_of(text):
@@ -1880,9 +2048,19 @@ def scope_problem(path):
     return None
 
 
+def word_hit(s, m):
+    left = s.rfind(" ", 0, m.start()) + 1
+    right = s.find(" ", m.end())
+    token = s[left:len(s) if right < 0 else right].strip("\"'`()[]<>,;:!?*").rstrip(".")
+    if FILE_WORD.search(token):
+        before = s[max(0, left - 40):left]
+        return not REPORT_FILE.search(token) and bool(RUN_BEFORE.search(before)) and not WORD_NEGATED.search(before)
+    return not WORD_NEGATED.search(s[max(0, m.start() - 40):m.start()])
+
+
 def security_words(text):
     paragraphs, current, part = [], [], None
-    for line in text.split("\n"):
+    for line in INLINE_PART.sub("\n", text).split("\n"):
         m = PART_HEAD.match(line)
         if m:
             part = " ".join((m.group("h") or m.group("k")).strip(" *_").lower().split())
@@ -1894,7 +2072,8 @@ def security_words(text):
     paragraphs.append(current)
     found = set()
     for lines in paragraphs:
-        found |= {w.group(0).lower() for w in SECURITY_WORDS.finditer(" ".join(" ".join(lines).split()))}
+        s = " ".join(" ".join(lines).split())
+        found |= {w.group(0).lower() for w in SECURITY_WORDS.finditer(s) if word_hit(s, w)}
     return sorted(found)
 
 
@@ -2011,13 +2190,31 @@ def scope_write_check(con, me, tool, ti):
                             f"Security gate: only the lead writes the scope file {target}. Send the change that you need to the lead.", target)
 
 
+def names_scope(text):
+    return bool(BASH_SCOPE.search(text)) and "scope.md" in text
+
+
+def interp_writes(low):
+    text, docs = split_heredocs(low)
+    if CD_SCOPE.search(text) and BASH_INTERP.search(text):
+        return True
+    if any(BASH_INTERP.search(head) and names_scope(body) for head, body in docs):
+        return True
+    try:
+        segs = [seg for seg in commands(text) if re.fullmatch(r"python[\d.]*|perl|ruby|node", seg[0])]
+    except ValueError:
+        segs = [seg.split() for seg in re.split(r"&&|\|\||[;&|\n]", text) if BASH_INTERP.search(seg)]
+    return any(not any(re.search(r"team\.py$", w) for w in seg) and any("scope.md" in w or "$" in w for w in seg) for seg in segs)
+
+
 def scope_bash_check(con, me, cmd):
     if me["lead"] or "scope.md" not in cmd.casefold():
         return None
     mode = security_mode()
     low = cmd.casefold()
     hit = BASH_SCOPE.search(low)
-    if mode == "off" or not hit or not BASH_WRITE.search(low):
+    loud = QUIET_REDIRECT.sub(lambda m: m.group(0) if "scope.md" in m.group(0) else " ", low)
+    if mode == "off" or not hit or not (BASH_WRITE.search(loud) or interp_writes(low)):
         return None
     return security_note(con, me, "Bash", task_ref(hit.group(0).upper()), "write", mode,
                          "security: this command names a scope file keep/T-<n>/scope.md and a command that can write. Only the lead writes "

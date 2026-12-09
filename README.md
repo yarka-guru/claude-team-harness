@@ -240,6 +240,18 @@ launchd ──> schedule/run-ritual.sh ──> claude -p "/daily" | "/planning" 
   exact text in the last 24 hours. A `reviewer` or `codex` agent that did not write the text
   records the PASS with one primary source per fact (`team.py factcheck pass`). It also checks that
   weekdays match dates and that a "first run" date is the schedule's real first firing.
+  The gate hashes title and body together. A PASS on a draft that starts with the title as
+  `# <title>`, `**Title:** <title>` or `Title: <title>` also opens the call, and a newer FAIL on any
+  form of the same title and body closes it again. For other shapes, `factcheck pass <body file>
+  --call <form> [--title "..."]` records the PASS on the exact text the gate will see, with the forms
+  `jira-create`, `jira-edit`, `gh-pr-create`, `gh-pr-edit`, `gh-release-create` and `slack-draft`.
+  It prints the call it covers.
+- Fact-check sources: besides `primary`, a claim can have `"source_kind": "lead-output"` (the
+  absolute path of a raw command output that the lead saved under `.claude/team/keep/`; refused when
+  the file is outside that folder, holds the text under check, was written with Edit or Write, or
+  does not hold the observed line with the token's value) or `"source_kind": "slack"` (the
+  permalink of a Slack message; the gate checks only the link form). `team.py stats` counts the
+  three kinds apart in `factcheck_pass_sources`.
 - Verdicts: when a `reviewer` or `codex` agent stops, the hook reads its verdict from the report.
   It reads every line in the first 600 characters that has the word "verdict" in its first 80
   characters: a fail on any of them makes the run FAIL, otherwise `NOT RUN` or `NOT COMPLETED`
@@ -253,6 +265,17 @@ launchd ──> schedule/run-ritual.sh ──> claude -p "/daily" | "/planning" 
   one current ask becomes an item that holds the full block text, later asks included. When the user's next prompt says a step is done ("done",
   "approved", "sent", not as a question), the `UserPromptSubmit` hook adds the open asks of that
   session and every waiting_user card to the lead's context, with the command that closes each card.
+- Wake-up reminder: the `Stop` hook blocks the end of a lead turn once when the reply waits for
+  somebody else and nothing will wake the lead: a "send the draft" item in the "What I need from
+  you" block («відправ чернетку» in Ukrainian), or a line outside code blocks that waits for a named
+  colleague's answer ("Waiting for Robin's reply", «Чекаю на відповідь …»). Names of tools, services
+  and bots, a name with digits and a negated wait ("no longer waiting") do not count. When the hook
+  can read the session transcript, a `ScheduleWakeup` or `CronCreate` in the same turn that did not
+  fail and was not cancelled, or a recurring `CronCreate` job of the last 7 days that is still
+  alive, lets the turn end. With no transcript, any `ScheduleWakeup` or `CronCreate` call of the turn
+  and any recurring `CronCreate` job the hook recorded keep the reminder quiet. Ritual runs and
+  subagents are not held. The reminder names a draft item as «відправ чернетку» and quotes a wait
+  for a colleague as the reply wrote it.
 - Security scope gate: see [Security scope gate](#security-scope-gate).
 - Dashboard: `dashboard/server.py` listens on 127.0.0.1 only and accepts only its own host names.
   Every `GET` endpoint reads the database without writing to it. The one write endpoint is
@@ -266,7 +289,9 @@ launchd ──> schedule/run-ritual.sh ──> claude -p "/daily" | "/planning" 
   `.claude/team/rituals/<kind>/<date>.md`. `run-ritual.sh` runs one ritual at a time with
   `lockf` on `.claude/team/state/ritual.lock`: a ritual that finds the lock taken waits for it up
   to `RITUAL_LOCK_WAIT` seconds (default 5400), then runs only if the day has not changed, its
-  note is still missing and the hour is still in its window.
+  note is still missing and the hour is still in its window. When a run on a model other than
+  `opus` fails with a "You've hit your ... limit" message and the ritual is still due, the script
+  runs it once more with `--model opus`, under the same budget cap per run.
 - Knowledge base: `.claude/knowledge/` starts empty. The team adds one entry per solved problem
   while working and in `reflect`/`retro`; `python3 .claude/skills/kb/kb.py` validates the entries and
   regenerates `INDEX.md`, and agents read the index before they start (skill `kb`).
@@ -342,7 +367,8 @@ Paths are derived from the files' own location. Environment overrides:
 | `TEAM_STE` | `off` | STE check mode: `off`, `warn` or `deny`; without it the value comes from the key `ste` in `config.json` |
 | `TEAM_STE_DIR` | `.claude/team/ste` | directory of your STE linter and its word lists |
 | `TEAM_SECURITY` | `deny` | security scope gate mode: `off`, `warn` or `deny`; without it the value comes from the key `security` in `config.json` |
-| `TEAM_KEEP` | `.claude/team/keep` | folder of `T-<n>/scope.md` scope files and scripts kept for later |
+| `TEAM_KEEP` | `.claude/team/keep` | folder of `T-<n>/scope.md` scope files, `lead-output` fact-check sources and scripts kept for later |
+| `TEAM_DM_HOLD` | `off` | message hold trial: `on` or `off`; without it the value comes from the key `dm_hold` in `config.json`. See [Message hold trial](#message-hold-trial-off-by-default) |
 | `RITUAL_LOCK_WAIT` | `5400` | `run-ritual.sh` only: seconds a ritual waits for another one to finish |
 
 The project slug is the workspace's absolute path with every non-alphanumeric character replaced
@@ -470,8 +496,9 @@ PROTOCOL.md tells agents to write in STE only while the check is on.
 
 ## Security scope gate
 
-Security work here means a run of an exploit or proof of concept, a scan, fuzzing, a
-prompt-injection or guardrail test, or a sandbox probe. Before such a run the lead copies
+Security work here means a run of an exploit or proof of concept, a scan that talks to a running
+system, fuzzing, a prompt-injection or guardrail test, or a sandbox probe. A static scan of image
+files, lockfiles or source code is ordinary work and needs no scope file. Before such a run the lead copies
 `.claude/team/security/scope-template.md` to `.claude/team/keep/T-<n>/scope.md` and fills it: the
 owner of the target, the user's approval with a date and their words in quote marks, the in-scope
 targets, permitted actions, the network boundary and stop conditions. The brief then carries a
@@ -499,6 +526,26 @@ gate lets the call through and goes to `state/security-errors.log`. Ordinary bri
 `Security scope:` line, on cards with no scope file, are not affected. Scope files can name hosts
 and accounts: the install adds `.claude/team/keep/` to the workspace `.gitignore`.
 
+## Message hold trial (off by default)
+
+A SendMessage to a busy teammate arrives twice: the hook gives it as team chat on the next tool
+call, and Claude Code delivers it again when the teammate's turn ends. With `{"dm_hold": "on"}` in
+`.claude/team/config.json` (or `TEAM_DM_HOLD=on` for one process) the hook keeps only its own copy
+for a named teammate that is running and whose last tool call started less than 2 minutes ago: it
+records the message, delivers it on the next tool call or holds the teammate's stop to give it, and
+denies the native send with "delivered, this is not an error". An absent key or any value other
+than `on` (spaces around it and letter case do not matter) is `off`, and `off` handles a SendMessage as before (`tests/test_dm_off.py` compares the
+two). The change applies on the next tool call.
+
+Known limits while it is on:
+
+- A changed message under a tool call id that was already merged into an earlier message is lost:
+  the hook returns the first message and blocks the native send.
+- If the output of a held stop fails, a retry can mark the teammate done with the message unread.
+- A teammate whose handle is a lead name (`main`, `lead`, `team-lead`) and who gets a message by its
+  agent id never sees the held copy.
+- If the sender's output pipe breaks after the record, the teammate gets the message twice.
+
 ## CLI
 
 `T` = `python3 .claude/team/team.py` from the workspace root.
@@ -517,8 +564,9 @@ T release [--path P] [--force]           drop your file claims
 T dashboard start|stop|status|open        status says whether 127.0.0.1 and the local domain answer
 T digest [--hours 24] | T stats [--days 7] | T transcripts [--hours 24]
 T factcheck tokens|pass|fail|waive|status <file> [--as ...] [--claims claims.json] [--note|--reason ...]
+          [--call jira-create|jira-edit|gh-pr-create|gh-pr-edit|gh-release-create|slack-draft [--title "..."]]
 T ritual <kind> <path> "<summary>"       record a written ritual note
-T vacuum [--days 14]                     drop old tool-activity rows
+T vacuum [--days 35]                     drop old tool-activity rows; refuses fewer than 30 days
 T ste <file|-> [--kind brief|chat|doc] [--soft]   check a draft with your STE linter
 python3 .claude/skills/kb/kb.py [--check|--review]   knowledge-base index
 ```
@@ -538,7 +586,8 @@ printed too, and `boot.sh` runs only when both fakes are set.
 
 The STE tests use the stand-in linter in `tests/ste_fixture/`, not a linter in `.claude/team/ste/`.
 One dashboard test runs the page's verdict function in `node` and is skipped when `node` is not
-installed.
+installed. `tests/test_ritual_run.py` runs `run-ritual.sh` with a stub `claude` and is skipped
+outside macOS, where `/usr/bin/lockf` is missing.
 
 Demo data for the dashboard, in a scratch database (the script refuses to run without both
 variables):
