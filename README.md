@@ -531,7 +531,7 @@ call, and Claude Code delivers it again when the teammate's turn ends. With `{"d
 for a named teammate that is running and whose last tool call started less than 2 minutes ago: it
 records the message, delivers it on the next tool call or holds the teammate's stop to give it, and
 denies the native send with "delivered, this is not an error". An absent key or any value other
-than `on` is `off`, and `off` handles a SendMessage as before (`tests/test_dm_off.py` compares the
+than `on` (spaces around it and letter case do not matter) is `off`, and `off` handles a SendMessage as before (`tests/test_dm_off.py` compares the
 two). The change applies on the next tool call.
 
 Known limits while it is on:

@@ -661,15 +661,15 @@ class SourceKindTest(Base):
             p.start()
             self.patches.append(p)
 
-    def lead_file(self, text="NAME   READY   UP-TO-DATE\nloki-read   2/2   2\nreplicas: 2\n"):
+    def lead_file(self, text="NAME   READY   UP-TO-DATE\napi-server   4/4   4\nreplicas: 4\n"):
         p = self.keep / "T-9" / "raw-prod.txt"
         p.write_text(text)
         return p
 
     def test_lead_output_source(self):
         raw = self.lead_file()
-        text = "The prod loki-read runs 2 replicas."
-        r = self.passed(text, [claim("2 replicas", str(raw), "replicas: 2", "lead-output")])
+        text = "The prod api-server runs 4 replicas."
+        r = self.passed(text, [claim("4 replicas", str(raw), "replicas: 4", "lead-output")])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIsNone(self.draft(text))
         stored = json.loads(self.sql("SELECT claims FROM factchecks")[0]["claims"])
@@ -682,27 +682,27 @@ class SourceKindTest(Base):
 
     def test_lead_output_refusals(self):
         raw = self.lead_file()
-        text = "The prod loki-read runs 2 replicas."
+        text = "The prod api-server runs 4 replicas."
         outside = self.write("outside.txt", raw.read_text())
-        for source, observed, want in [(str(raw), "replicas: 3", "is not in"), ("raw-prod.txt", "replicas: 2", "absolute path"),
-                                       (str(self.keep / "T-9" / "none.txt"), "replicas: 2", "cannot read"), (str(raw), "", "empty observed"),
-                                       (str(outside), "replicas: 2", "keep/ folder"), (str(ROOT / "teamlib.py"), "import json", "keep/ folder")]:
-            r = self.passed(text, [claim("2 replicas", source, observed, "lead-output")])
+        for source, observed, want in [(str(raw), "replicas: 6", "is not in"), ("raw-prod.txt", "replicas: 4", "absolute path"),
+                                       (str(self.keep / "T-9" / "none.txt"), "replicas: 4", "cannot read"), (str(raw), "", "empty observed"),
+                                       (str(outside), "replicas: 4", "keep/ folder"), (str(ROOT / "teamlib.py"), "import json", "keep/ folder")]:
+            r = self.passed(text, [claim("4 replicas", source, observed, "lead-output")])
             self.assertEqual(r.returncode, 1, source)
             self.assertIn(want, r.stderr, source)
         self.run_hook("Write", {"file_path": str(raw), "content": raw.read_text()}, "eng1")
-        r = self.passed(text, [claim("2 replicas", str(raw), "replicas: 2", "lead-output")])
+        r = self.passed(text, [claim("4 replicas", str(raw), "replicas: 4", "lead-output")])
         self.assertIn("software-engineer#eng1 wrote", r.stderr)
 
     def test_lead_output_is_not_a_written_file(self):
-        text = "The prod loki-read runs 3 replicas."
+        text = "The prod api-server runs 6 replicas."
         draft = self.keep / "T-9" / "draft.md"
-        self.run_hook("Write", {"file_path": str(draft), "content": "replicas: 3\n"})
-        draft.write_text("replicas: 3\n")
-        r = self.passed(text, [claim("3 replicas", str(draft), "replicas: 3", "lead-output")])
+        self.run_hook("Write", {"file_path": str(draft), "content": "replicas: 6\n"})
+        draft.write_text("replicas: 6\n")
+        r = self.passed(text, [claim("6 replicas", str(draft), "replicas: 6", "lead-output")])
         self.assertIn("lead wrote", r.stderr)
-        raw = self.lead_file("The prod loki-read runs 3 replicas.\n")
-        r = self.cli("pass", str(raw), "--as", "reviewer#rev1", "--claims", self.claims("c.json", [claim("3 replicas", str(raw), "runs 3 replicas", "lead-output")]))
+        raw = self.lead_file("The prod api-server runs 6 replicas.\n")
+        r = self.cli("pass", str(raw), "--as", "reviewer#rev1", "--claims", self.claims("c.json", [claim("6 replicas", str(raw), "runs 6 replicas", "lead-output")]))
         self.assertIn("is the file under check", r.stderr)
 
     def test_abbreviated_options_are_refused(self):
@@ -717,53 +717,53 @@ class SourceKindTest(Base):
 
     def test_source_path_and_value_are_exact(self):
         raw = self.keep / "T-9" / "raw.txt"
-        self.run_hook("Write", {"file_path": str(raw), "content": "replicas: 2\n"})
-        raw.write_text("replicas: 2\n")
-        r = self.passed("The prod loki-read runs 2 replicas.", [claim("2 replicas", str(raw) + " ", "replicas: 2", "lead-output")])
+        self.run_hook("Write", {"file_path": str(raw), "content": "replicas: 4\n"})
+        raw.write_text("replicas: 4\n")
+        r = self.passed("The prod api-server runs 4 replicas.", [claim("4 replicas", str(raw) + " ", "replicas: 4", "lead-output")])
         self.assertIn("lead wrote", r.stderr)
-        twenty = self.lead_file("replicas: 20\n")
-        r = self.passed("The prod loki-read runs 2 replicas.", [claim("2 replicas", str(twenty), "replicas: 2", "lead-output")], name="u.txt")
+        forty = self.lead_file("replicas: 40\n")
+        r = self.passed("The prod api-server runs 4 replicas.", [claim("4 replicas", str(forty), "replicas: 4", "lead-output")], name="u.txt")
         self.assertIn("is not in", r.stderr)
-        self.lead_file("x replicas: 2, y\n")
-        self.assertEqual(self.passed("The prod loki-read runs 2 replicas.", [claim("2 replicas", str(twenty), "replicas: 2", "lead-output")],
+        self.lead_file("x replicas: 4, y\n")
+        self.assertEqual(self.passed("The prod api-server runs 4 replicas.", [claim("4 replicas", str(forty), "replicas: 4", "lead-output")],
                                      name="v.txt").returncode, 0)
 
     def test_lead_output_that_holds_the_draft_is_refused(self):
-        text = "The prod loki-read runs 3 replicas."
+        text = "The prod api-server runs 6 replicas."
         draft = self.lead_file("Draft for Robin:\n" + text + "\n")
         saved = self.write("copy.txt", text)
-        r = self.cli("pass", str(saved), "--as", "reviewer#rev1", "--claims", self.claims("c.json", [claim("3 replicas", str(draft), "runs 3 replicas", "lead-output")]))
+        r = self.cli("pass", str(saved), "--as", "reviewer#rev1", "--claims", self.claims("c.json", [claim("6 replicas", str(draft), "runs 6 replicas", "lead-output")]))
         self.assertEqual(r.returncode, 1)
         self.assertIn("holds the text under check", r.stderr)
 
     def test_call_body_file_is_not_its_own_source(self):
-        body = self.lead_file("The prod loki-read runs 3 replicas.\n")
-        title = "PROJ-1: loki-read runs 3 replicas"
-        c = self.claims("c.json", [claim("PROJ-1", "jira getJiraIssue PROJ-1", "loki-read"), claim("3 replicas", str(body), "runs 3 replicas", "lead-output")])
+        body = self.lead_file("The prod api-server runs 6 replicas.\n")
+        title = "PROJ-1: api-server runs 6 replicas"
+        c = self.claims("c.json", [claim("PROJ-1", "jira getJiraIssue PROJ-1", "api-server"), claim("6 replicas", str(body), "runs 6 replicas", "lead-output")])
         r = self.cli("pass", str(body), "--as", "reviewer#rev1", "--claims", c, "--call", "gh-pr-create", "--title", title)
         self.assertEqual(r.returncode, 1)
         self.assertIn("is the file under check", r.stderr)
         self.assertTrue(self.bash(f"gh pr create --title '{title}' --body-file {body}"))
-        draft = self.write("body.md", "The prod loki-read runs 3 replicas.\n")
+        draft = self.write("body.md", "The prod api-server runs 6 replicas.\n")
         r = self.cli("pass", str(draft), "--as", "reviewer#rev1", "--claims", c, "--call", "gh-pr-create", "--title", title)
         self.assertEqual(r.returncode, 1)
         self.assertIn("holds the text under check", r.stderr)
 
     def test_lead_output_value_matches_the_token(self):
-        text = "The prod loki-read runs 2 replicas."
-        for raw, observed in [("replicas: 2.5\n", "replicas: 2"), ("replicas: 20\n", "replicas: 20"), ("replicas: 1,2\n", "replicas: 1,2")]:
+        text = "The prod api-server runs 4 replicas."
+        for raw, observed in [("replicas: 4.5\n", "replicas: 4"), ("replicas: 40\n", "replicas: 40"), ("replicas: 1,4\n", "replicas: 1,4")]:
             f = self.lead_file(raw)
-            r = self.passed(text, [claim("2 replicas", str(f), observed, "lead-output")], name="v.txt")
+            r = self.passed(text, [claim("4 replicas", str(f), observed, "lead-output")], name="v.txt")
             self.assertEqual(r.returncode, 1, raw)
-        f = self.lead_file("replicas: 2\n")
-        self.assertEqual(self.passed(text, [claim("2 replicas", str(f), "replicas: 2", "lead-output")], name="w.txt").returncode, 0)
+        f = self.lead_file("replicas: 4\n")
+        self.assertEqual(self.passed(text, [claim("4 replicas", str(f), "replicas: 4", "lead-output")], name="w.txt").returncode, 0)
 
     def test_lead_output_units_and_padded_dates(self):
         for i, (text, raw, observed) in enumerate([
-                ("The pod requests 2 GiB of memory.", "resources:\n  requests:\n    memory: 2Gi\n", "memory: 2Gi"),
-                ("The backup job last ran on December 9.", "lastScheduleTime: 2026-12-09T03:00:00Z\n", "lastScheduleTime: 2026-12-09T03:00:00Z"),
-                ("The CPU limit is 500m.", "limits:\n  cpu: 500m\n", "cpu: 500m"),
-                ("The prod loki-read runs 2 replicas.", "NAME        READY   UP-TO-DATE\nloki-read   2/2     2\n", "loki-read   2/2     2")]):
+                ("The pod requests 3 GiB of memory.", "resources:\n  requests:\n    memory: 3Gi\n", "memory: 3Gi"),
+                ("The backup job last ran on January 7.", "lastScheduleTime: 2026-01-07T04:30:00Z\n", "lastScheduleTime: 2026-01-07T04:30:00Z"),
+                ("The CPU limit is 250m.", "limits:\n  cpu: 250m\n", "cpu: 250m"),
+                ("The prod api-server runs 4 replicas.", "NAME        READY   UP-TO-DATE\napi-server   4/4     4\n", "api-server   4/4     4")]):
             f = self.lead_file(raw)
             claims = [claim(t["text"], str(f), observed, "lead-output") for t in T.fact_tokens(text)]
             r = self.passed(text, claims, name=f"u{i}.txt")
@@ -774,8 +774,8 @@ class SourceKindTest(Base):
                 ("The fix shipped in PROJ-41.", "key: PROJ-41\nstatus: Done\n", "key: PROJ-41"),
                 ("The chart is at version 2.4.0.", "version: 2.4.0\n", "version: 2.4.0"),
                 ("The job runs at 03:00 UTC.", "schedule: 0 3 * * *  # 03:00 UTC\n", "# 03:00 UTC"),
-                ("The node worker-04 has 8 GPUs.", "nvidia.com/gpu: 8\n", "nvidia.com/gpu: 8"),
-                ("The pod loki-read-2 restarted 5 times.", "loki-read-2   1/1   Running   5   3d\n", "loki-read-2   1/1   Running   5   3d"),
+                ("The node node-07 has 2 GPUs.", "nvidia.com/gpu: 2\n", "nvidia.com/gpu: 2"),
+                ("The pod cache-2 restarted 3 times.", "cache-2   1/1   Running   3   2d\n", "cache-2   1/1   Running   3   2d"),
                 ("The window is 10:00-12:00 UTC.", "window: 10:00-12:00 UTC\n", "window: 10:00-12:00 UTC")]):
             f = self.lead_file(raw)
             claims = [claim(t["text"], str(f), observed, "lead-output") for t in T.fact_tokens(text)]
@@ -799,19 +799,19 @@ class SourceKindTest(Base):
             r = self.passed(text, [claim("2 degrees", str(f), raw.strip(), "lead-output")], name="m.txt")
             self.assertEqual(r.returncode, 1, raw)
             self.assertIn("does not show the value", r.stderr)
-        for raw, observed in (("degrees: 2\n", "degrees: 2"), ("window: 2026-12-02T10:00Z\n", "window: 2026-12-02T10:00Z")):
+        for raw, observed in (("degrees: 2\n", "degrees: 2"), ("window: 2026-01-02T09:00Z\n", "window: 2026-01-02T09:00Z")):
             f = self.lead_file(raw)
-            self.assertEqual(self.passed(text if "degrees" in raw else "The window is on December 2.",
-                                         [claim("2 degrees" if "degrees" in raw else "December 2", str(f), observed, "lead-output")],
+            self.assertEqual(self.passed(text if "degrees" in raw else "The window is on January 2.",
+                                         [claim("2 degrees" if "degrees" in raw else "January 2", str(f), observed, "lead-output")],
                                          name="n.txt").returncode, 0, raw)
 
     def test_write_through_a_link_counts(self):
         raw = self.keep / "T-9" / "raw.txt"
-        raw.write_text("replicas: 2\n")
+        raw.write_text("replicas: 4\n")
         link = self.keep / "T-9" / "capture.txt"
         link.symlink_to(raw)
-        self.run_hook("Write", {"file_path": str(link), "content": "replicas: 2\n"})
-        r = self.passed("The prod loki-read runs 2 replicas.", [claim("2 replicas", str(raw), "replicas: 2", "lead-output")])
+        self.run_hook("Write", {"file_path": str(link), "content": "replicas: 4\n"})
+        r = self.passed("The prod api-server runs 4 replicas.", [claim("4 replicas", str(raw), "replicas: 4", "lead-output")])
         self.assertIn("lead wrote", r.stderr)
 
     def test_lead_output_is_read_once(self):
@@ -823,18 +823,18 @@ class SourceKindTest(Base):
             if path == str(raw):
                 reads.append(path)
                 if len(reads) > 1:
-                    return "replicas: 3\n", None
+                    return "replicas: 6\n", None
             return real(path, here)
 
-        claims = [claim("2 replicas", str(raw), "replicas: 2", "lead-output")]
+        claims = [claim("4 replicas", str(raw), "replicas: 4", "lead-output")]
         with mock.patch.object(T, "read_body", counting):
-            self.assertEqual(T.fact_problems("The prod loki-read runs 2 replicas.", claims), [])
+            self.assertEqual(T.fact_problems("The prod api-server runs 4 replicas.", claims), [])
         self.assertEqual(len(reads), 1)
         self.assertEqual(claims[0]["source_hash"], T.fact_hash(raw.read_text()))
         with mock.patch.object(T, "read_body", counting), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
             import team
-            args = team.argparse.Namespace(action="pass", file=str(self.write("t.txt", "The prod loki-read runs 2 replicas.")), as_="reviewer#rev1",
-                                           claims=self.claims("c.json", [claim("2 replicas", str(raw), "replicas: 2", "lead-output")]),
+            args = team.argparse.Namespace(action="pass", file=str(self.write("t.txt", "The prod api-server runs 4 replicas.")), as_="reviewer#rev1",
+                                           claims=self.claims("c.json", [claim("4 replicas", str(raw), "replicas: 4", "lead-output")]),
                                            note=None, reason=None, json=False, call=None, title=None)
             reads.clear()
             con = T.connect()
@@ -862,20 +862,20 @@ class SourceKindTest(Base):
 
 LIVE_GATE_TEXTS = [
     ("mcp__claude_ai_Atlassian_Rovo__editJiraIssue",
-     {"issueIdOrKey": "PROJ-7", "fields": {"description": "Runs 2 replicas. >", "summary": "Status <draft"}},
-     "Runs 2 replicas. >\nStatus <draft"),
+     {"issueIdOrKey": "PROJ-7", "fields": {"description": "Runs 4 replicas. >", "summary": "Status <draft"}},
+     "Runs 4 replicas. >\nStatus <draft"),
     ("mcp__claude_ai_Atlassian_Rovo__editJiraIssue",
-     {"issueIdOrKey": "PROJ-7", "fields": {"description": "Runs 2 replicas.", "labels": ["v1.2.3"], "summary": "Status"}, "update": {"comment": [{"add": {"body": "Deployed v2.8.0"}}]}},
-     "Runs 2 replicas.\nStatus\nDeployed v2.8.0"),
+     {"issueIdOrKey": "PROJ-7", "fields": {"description": "Runs 4 replicas.", "labels": ["v1.2.3"], "summary": "Status"}, "update": {"comment": [{"add": {"body": "Deployed v2.8.0"}}]}},
+     "Runs 4 replicas.\nStatus\nDeployed v2.8.0"),
     ("mcp__claude_ai_Atlassian_Rovo__editJiraIssue",
-     {"issueIdOrKey": "PROJ-7", "fields": {"customfield_1": "keep 30 days", "summary": "Window on 2026-12-16"}},
-     "keep 30 days\nWindow on 2026-12-16"),
+     {"issueIdOrKey": "PROJ-7", "fields": {"customfield_1": "keep 30 days", "summary": "Window on 2026-01-21"}},
+     "keep 30 days\nWindow on 2026-01-21"),
     ("mcp__claude_ai_Atlassian_Rovo__createJiraIssue",
-     {"projectKey": "PROJ", "summary": "Status", "description": "Runs 2 replicas.", "additional_fields": {"customfield_2": "3 pods", "priority": {"name": "P1"}}},
-     "Status\nRuns 2 replicas.\n3 pods"),
+     {"projectKey": "PROJ", "summary": "Status", "description": "Runs 4 replicas.", "additional_fields": {"customfield_2": "3 pods", "priority": {"name": "P1"}}},
+     "Status\nRuns 4 replicas.\n3 pods"),
     ("mcp__claude_ai_Atlassian_Rovo__createJiraIssue",
-     {"projectKey": "PROJ", "summary": "Pruned 12.5 GiB", "description": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "On 2026-12-09 at 03:00 UTC"}]}]}},
-     "Pruned 12.5 GiB\nOn 2026-12-09 at 03:00 UTC"),
+     {"projectKey": "PROJ", "summary": "Pruned 7.5 GiB", "description": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "On 2026-01-14 at 05:00 UTC"}]}]}},
+     "Pruned 7.5 GiB\nOn 2026-01-14 at 05:00 UTC"),
     ("mcp__claude_ai_Atlassian_Rovo__createJiraIssue",
      {"projectKey": "PROJ", "description": "Body first 7 snapshots", "summary": "Title second", "additional_fields": {"customfield_9": "v3.4.1", "customfield_1": "40%"}},
      "Title second\nBody first 7 snapshots\nv3.4.1\n40%"),

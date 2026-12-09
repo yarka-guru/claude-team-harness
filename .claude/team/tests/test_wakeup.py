@@ -97,7 +97,7 @@ class ReminderTest(Base):
         self.assertIn("Відправ чернетку Олі", asks[0])
 
     def test_wakeup_in_the_turn_gives_no_reminder(self):
-        for name, ti in [("CronCreate", {"cron": "13 12 9 12 *", "prompt": "check", "recurring": False}),
+        for name, ti in [("CronCreate", {"cron": "13 10 15 1 *", "prompt": "check", "recurring": False}),
                          ("ScheduleWakeup", {"delaySeconds": 600, "prompt": "check"})]:
             self.tool(name, ti)
             self.assertIsNone(self.stop(DRAFT_REPORT), name)
@@ -172,13 +172,13 @@ class ReminderTest(Base):
         self.call(log, "c1", "CronCreate", {"cron": "99 * * * *", "prompt": "x", "recurring": False}, "Invalid cron expression", error=True)
         self.assertEqual(self.stop(DRAFT_REPORT, transcript=log)["decision"], "block")
         self.stop("ok", active=True, transcript=log)
-        self.call(log, "c2", "CronCreate", {"cron": "13 12 9 12 *", "prompt": "x", "recurring": False},
-                  "Scheduled one-shot job abc12345 (Dec 9 12:13pm). Session-only.")
+        self.call(log, "c2", "CronCreate", {"cron": "13 10 15 1 *", "prompt": "x", "recurring": False},
+                  "Scheduled one-shot job abc12345 (Jan 15 10:13am). Session-only.")
         self.call(log, "d1", "CronDelete", {"id": "abc12345"}, "Cancelled job abc12345.")
         self.assertEqual(self.stop(DRAFT_REPORT, transcript=log)["decision"], "block")
         self.stop("ok", active=True, transcript=log)
-        self.call(log, "c3", "CronCreate", {"cron": "23 12 9 12 *", "prompt": "x", "recurring": False},
-                  "Scheduled one-shot job abc99999 (Dec 9 12:23pm). Session-only.")
+        self.call(log, "c3", "CronCreate", {"cron": "41 10 15 1 *", "prompt": "x", "recurring": False},
+                  "Scheduled one-shot job abc99999 (Jan 15 10:41am). Session-only.")
         self.assertIsNone(self.stop(DRAFT_REPORT, transcript=log))
 
     def test_deleting_one_recurring_job_keeps_the_other(self):
