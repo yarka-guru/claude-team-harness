@@ -1,6 +1,9 @@
 import contextlib
 import io
 import json
+import re
+import random
+from collections import Counter
 import os
 import subprocess
 import sys
@@ -792,6 +795,38 @@ class SourceKindTest(Base):
         f = self.lead_file("degrees: 2\n")
         self.assertEqual(self.passed(text, [claim("2 degrees", str(f), "2", "lead-output")], name="p.txt").returncode, 0)
 
+    def test_lead_output_exponent_and_whole_dates(self):
+        cases = [("The temperature is 2 degrees.", "2 degrees", "degrees: 2e3", 1),
+                 ("The release is on 2026-01-09.", "2026-01-09", "release_date=2026-09-01", 0),
+                 ("The release is on 2026-01-09.", "2026-01-09", "release_date=2026-01-09", 0),
+                 ("The release is on January 9.", "January 9", "released: Jan 9, 2026", 0),
+                 ("The release is on January 9.", "January 9", "released: 2026-09-01", 0),
+                 ("Release March 7, 2027.", "March 7, 2027", "sensor ratio=7.03", 1),
+                 ("Release March 7, 2027.", "March 7, 2027", "release on March 7 (2028)", 1),
+                 ("Release March 7, 2027.", "March 7, 2027", "raw=MARCH 7, 2027", 0),
+                 ("The job runs at 03:00 UTC.", "03:00 UTC", "next run: 2026-01-10T03:00:00Z", 0),
+                 ("The job runs at 03:00 UTC.", "03:00 UTC", "next run: 2026-01-10T13:00:00Z", 1),
+                 ("The job runs at 03:00 UTC.", "03:00 UTC", "next run: 2026-01-10T03:30:00Z", 1),
+                 ("The backup runs every Tuesday.", "Tuesday", "weekly on Tuesday", 0),
+                 ("The backup runs every Tuesday.", "Tuesday", "weekly on Monday", 1),
+                 ("Run at 09:30:45.", "09:30:45", "started 09:30:12", 1),
+                 ("Run at 09:30:45.", "09:30:45", "started 09:30:45", 0),
+                 ("Run at 21:30.", "21:30", "start 09:30 PST", 1),
+                 ("Run at 09:30.", "09:30", "start 09:30 PST", 0),
+                 ("Run at 9 PM.", "9 PM", "start 21:00", 1),
+                 ("Run at 01:30.", "01:30", "started 13:30 AM", 1),
+                 ("Run at 1:30 PM today.", "1:30 PM", "started 13:30", 1),
+                 ("Run at 09:00.", "09:00", "started 9:00PMUTC", 1),
+                 ("Run at 09:00.", "09:00", "Raw UTC offset is -09:00", 1),
+                 ("Run at 09:00.", "09:00", "started 09:00 UTC", 0),
+                 ("Run at 12:30.", "12:30", "started 00:30 PM", 1),
+                 ("Run at 12:30.", "12:30", "started 0:30 PM", 1),
+                 ("Run at 12:30.", "12:30", "started 12:30 PM", 0)]
+        for i, (text, token, observed, rc) in enumerate(cases):
+            f = self.lead_file(observed + "\n")
+            r = self.passed(text, [claim(token, str(f), observed, "lead-output")], name=f"e{i}.txt")
+            self.assertEqual(r.returncode, rc, (token, observed, r.stderr))
+
     def test_lead_output_minus_sign_refuses(self):
         text = "The temperature is 2 degrees."
         for raw in ("degrees: -2\n", "degrees: −2\n", "degrees:-02\n"):
@@ -903,6 +938,86 @@ class TokenTest(unittest.TestCase):
             self.assertIn(want, got)
         self.assertFalse([t for t in got if t[1] in ("UTF-8", "T-44", "03", "12.5", "8", "44")])
         self.assertEqual(self.kinds("ок, дякую"), [])
+
+    def live_kinds(self, text):
+        with mock.patch.object(T, "MARKUP_SYNTAX", re.compile(r"[\s\S]*")):
+            return self.kinds(text)
+
+    def test_markup_is_only_real_markup(self):
+        self.assertIn(("date", "2026-01-20"), self.kinds("Deploy <soon\nThe window is 2026-01-20 10:00 UTC.\n>"))
+        self.assertIn(("time", "10:00 UTC"), self.kinds("Deploy <soon\nThe window is 2026-01-20 10:00 UTC.\n>"))
+        self.assertIn(("number", "2 replicas"), self.kinds("Status <draft\nRuns 2 replicas. >"))
+        self.assertIn(("version", "2.4.1"), self.kinds("See <https://example.slack.com/archives/C1/p1700000000000000|release 2.4.1 notes>."))
+        self.assertIn(("pr", "https://github.com/o/r/pull/46"), self.kinds("Merged <https://github.com/o/r/pull/46|the fix>."))
+        self.assertIn(("date", "2027-03-05"), self.kinds("<@U0123|Robin> agreed to 2027-03-05."))
+        self.assertIn(("time", "10:00 UTC"), self.kinds("<!here> deploy at 10:00 UTC."))
+        self.assertIn(("number", "7.5 GiB"), self.kinds("<b>Pruned 7.5 GiB</b>"))
+        self.assertIn(("number", "2 replicas"), self.kinds("Status <draft Runs 2 replicas. >"))
+        self.assertIn(("date", "2026-01-20"), self.kinds("Rollout <today on 2026-01-20 at 10:00 UTC>"))
+        self.assertIn(("jira", "OPS-42"), self.kinds('See <a href="/browse/OPS-42">ticket</a>.'))
+        self.assertIn(("pr", "https://github.com/acme/demo/pull/42"), self.kinds("Release: <!date^1780000000^{date_short}^https://github.com/acme/demo/pull/42|release day>"))
+        self.assertIn(("number", "42 ms"), self.kinds('Plot <img alt="Latency < 42 ms">'))
+        self.assertEqual(self.kinds('<span title="x">Hi</span> <img src="a.png" alt="b"/> <details><summary>More</summary></details>'), [])
+        self.assertEqual(self.kinds("<@U0123> <#C0456> <!channel> <br/> <a href=\"x\">link</a>"), [])
+        self.assertEqual(self.kinds('Use <input type="number" max="42">'), [])
+        self.assertEqual(self.kinds('Use <custom-meter max="42">'), [])
+        self.assertEqual(self.kinds("Due <!date^1392734382^{date}|Feb 18, 2027>."), self.live_kinds("Due <!date^1392734382^{date}|Feb 18, 2027>."))
+        big = "Latency 42 ms. <span title=\"https://example.test/" + "a" * 51000 + "\">link</span>"
+        self.assertEqual(self.kinds(big), self.live_kinds(big))
+        self.assertIn(("number", "42 ms"), self.kinds(big))
+        huge = "Latency 42 ms <soon 3 pods> " + "b " * T.FACT_MAX
+        self.assertIsNone(T.fact_tokens(huge))
+
+    def test_attribute_names_may_start_with_a_sign(self):
+        for text in ['Use <template #default="{ count = 42 }">', 'Use <button @click="add(42)">', 'Use <comp :size="42">', 'Use <input [max]="42">',
+                     'Use <button (click)="add(42)">', 'Use <div *ngIf="count == 42">', 'Use <input [(ngModel)]="v" max="42">', 'Use <input #box>']:
+            self.assertEqual(self.kinds(text), [], text)
+            self.assertEqual(self.kinds(text), self.live_kinds(text), text)
+
+    def test_hash_or_bracket_attribute_needs_a_letter(self):
+        self.assertIn(("pr", "#321"), self.kinds("Fixed <in PR #321>"))
+        self.assertIn(("pr", "#42"), self.kinds("See <see #42 and #43>"))
+        self.assertIn(("pr", "#43"), self.kinds("See <see #42 and #43>"))
+        self.assertIn(("number", "42"), self.kinds("Count <note (42)>"))
+        self.assertIn(("number", "42"), self.kinds("Count <note [42]>"))
+
+    def test_each_span_is_scanned_alone(self):
+        kinds = self.kinds("Count <note: 42> ship <today: 7 days>.")
+        self.assertIn(("number", "42"), kinds)
+        self.assertIn(("number", "7 days"), kinds)
+        self.assertFalse([t for t in kinds if ">" in t[1] or "<" in t[1]], kinds)
+
+    def test_span_ends_at_the_first_bracket_outside_quotes(self):
+        self.assertEqual(self.kinds('Use <meter title="42 > baseline">'), [])
+        self.assertEqual(self.kinds('Use <meter title="42 > baseline">'), self.live_kinds('Use <meter title="42 > baseline">'))
+        self.assertIn(("number", "3 pods"), self.kinds("Run <don't 3 pods> now"))
+
+    def test_new_scanner_adds_only_the_text_of_spans_that_are_not_markup(self):
+        rnd = random.Random(20260115)
+        facts = ["3 pods", "2026-01-20", "10:00 UTC", "v2.6.0", "PROJ-41", "https://github.com/o/r/pull/42", "42 ms", "Tuesday", "#57",
+                 "9 PM", "20.01", "0 3 * * 1", "/browse/OPS-42"]
+        names = ["a", "b", "span", "img", "input", "custom-meter", "x", "soon", "draft", "today", "details", "p", "br"]
+        attrs = ["", " href=\"{f}\"", " title='{f}'", " max=42", " alt=\"{f}\"", " data-x={w}", " controls", " class=\"a b\"", " {f}", " {w} {f}",
+                 " = {f}", " 3 {w}", " src=\"https://example.test/{w}\""]
+        shapes = ["<{n}{a}>", "</{n}>", "<{n}{a}/>", "<{n}{a}>{f}</{n}>", "<@U1|{f}>", "<#C1|{f}>", "<!here> {f}", "<!date^1^{{date}}^https://x.test|{f}>",
+                  "<!-- {f} -->", "<https://x.test/{w}|{f}>", "<mailto:a@b.test|{f}>", "<{n}\n{f}\n>", "a < b {f} > c", "<{f}>", "<{n} {f}"]
+        checked = differ = 0
+        for _ in range(4000):
+            f, w = rnd.choice(facts), rnd.choice(["x1", "on", "42", "go-1", "v2"])
+            n = rnd.choice(names)
+            a = "".join(rnd.choice(attrs) for _ in range(rnd.randint(0, 2))).format(f=f, w=w)
+            text = " ".join(rnd.choice(shapes).format(n=n, a=a, f=f, w=w) for _ in range(rnd.randint(1, 3)))
+            text = rnd.choice(["", "Run {f}. ", "- "]).format(f=rnd.choice(facts)) + text
+            live, new = Counter(self.live_kinds(text)), Counter(self.kinds(text))
+            self.assertFalse(live - new, (text, sorted(live - new)))
+            s = T.fact_prep(text)
+            plain = all(T.MARKUP_SYNTAX.fullmatch(s, m.start(), T.markup_end(s, m.start(), m.end())) for m in re.finditer(T.MARKUP, s))
+            if plain:
+                self.assertEqual(live, new, text)
+            checked += 1
+            differ += live != new
+        self.assertGreater(differ, 100)
+        self.assertEqual(checked, 4000)
 
     def test_noise(self):
         self.assertEqual(self.kinds("See #57 https://github.com/o/r/pull/57 got 200 with retries"),

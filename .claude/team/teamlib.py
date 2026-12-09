@@ -87,6 +87,21 @@ TEXT = {
     "guard.asks_error": ("open-asks reminder: error in {fn}, no reminder this time", "нагадування про «Потрібен ти»: помилка в {fn}, цього разу без нагадування"),
     "guard.dm_error": ("DM delivery: error in {fn}, the message went the native way", "доставка DM: помилка в {fn}, повідомлення пішло штатним шляхом"),
     "guard.wakeup_error": ("wake-up reminder: error in {fn}, no reminder this time", "нагадування про будильник: помилка в {fn}, цього разу без нагадування"),
+    "guard.bounce": ("dm bounce shown at the end of the turn", "повернення DM показано в кінці ходу"),
+    "items.carried": ("Still open from earlier turns:", "Ще відкрито з попередніх ходів:"),
+    "items.carried_line": ("- {text} (since {at})", "- {text} (з {at})"),
+    "items.more": ("- … and {n} more: {cli} needs", "- … і ще {n}: {cli} needs"),
+    "items.card_title": ("Needs you: {text}", "Потрібен ти: {text}"),
+    "items.card_note": ("«What I need from you» item since {at}: {blocks} blocks, {hours} h. Full text: {text}",
+                        "пункт «Що від тебе» з {at}: {blocks} блоків, {hours} год. Повний текст: {text}"),
+    "items.card_moved": ("Needs-you items: «{text}» stayed in {blocks} blocks or {hours} h. The hook moved it to the waiting_user card {card}. "
+                         "Leave it out of the next «What I need from you» block. When the user answers, close the card: `{cli} task done {card}`.",
+                         "Пункти «Потрібен ти»: «{text}» стояв у {blocks} блоках або {hours} год. Хук переніс його на картку waiting_user {card}. "
+                         "Не став його в наступний блок «Що від тебе». Коли користувач відповість, закрий картку: `{cli} task done {card}`."),
+    "items.line": ("- {id} open item since {at}: {text} — close: {cli} needs close {num}", "- {id} відкритий пункт з {at}: {text} — закрити: {cli} needs close {num}"),
+    "items.closed": ("closed #{n}: {text}", "закрито #{n}: {text}"),
+    "items.missing": ("#{n}: no open item in this session", "#{n}: у цій сесії немає такого відкритого пункту"),
+    "items.ids": ("give the item ids from `team.py needs`, or all", "дай номери пунктів з `team.py needs` або all"),
     "guard.wakeup": ("wake-up reminder: the turn ended with {what} and no wake-up", "нагадування про будильник: хід закінчився з {what} без будильника"),
     "guard.waived": ("fact-check: the lead waived {h} — {reason}", "фактчек: лід пропустив перевірку {h} — {reason}"),
     "guard.git": ("{wt} ({branch}): git operation blocked — {names} editing here", "{wt} ({branch}): заблоковано git-операцію — тут редагує {names}"),
@@ -282,22 +297,46 @@ def open_asks(con, session=None, upto=None):
         except ValueError:
             data = {}
         lead = isinstance(data, dict) and data.get("type") == "lead_ask"
+        if lead and data.get("tracked") is True:
+            continue
         extra = "(kind='tool' AND target='Stop')" if lead else "agent_id = ?"
         if con.execute(f"SELECT 1 FROM events WHERE id>? AND id<=? AND session IS ? AND ({ASK_CLOSED_SQL} OR {extra}) LIMIT 1",
                        (r["id"], top, r["session"], *([] if lead else [r["agent_id"]]))).fetchone():
             continue
         out.append({"kind": "ask", "id": f"#{r['id']}", "ts": r["ts"], "session": r["session"], "actor": r["actor"],
                     "type": data.get("type") if isinstance(data, dict) else None, "text": r["text"] or ""})
+    for i in open_items(con, session):
+        out.append({"kind": "item", "id": f"#{i['id']}", "num": i["id"], "ts": i["ts"], "session": i["session"], "actor": "lead", "type": "item",
+                    "text": i["text"]})
     for t in con.execute("SELECT * FROM tasks WHERE status='waiting_user' ORDER BY seq"):
         out.append({"kind": "card", "id": t["id"], "ts": t["updated"], "session": t["session"], "actor": t["owner"], "type": "waiting_user",
                     "text": f"{t['title']}{' — ' + t['note'] if t['note'] else ''}"})
     return out
 
 
+def item_text(line):
+    return norm(re.sub(LIST_MARK, "", line or ""))
+
+
+def ask_key(line):
+    return item_text(line)
+
+
+def open_items(con, session=None):
+    where = " AND session IS ?" if session else ""
+    args = (session,) if session else ()
+    closed = {r[0] for r in con.execute(f"SELECT json_extract(data,'$.item') FROM events WHERE kind='ask_close' AND json_valid(data){where}", args)}
+    return [{"id": r["id"], "ts": r["ts"], "session": r["session"], "text": r["text"] or "", "key": norm(r["text"]),
+             "blocks": (json.loads(r["data"]).get("blocks") if r["data"] else None) or 1}
+            for r in con.execute(f"SELECT * FROM events WHERE kind='ask_item'{where} ORDER BY id", args) if r["id"] not in closed]
+
+
 def ask_line(a, width=200):
     when = time.strftime("%m-%d %H:%M", time.localtime(a["ts"])) if a["ts"] else "?"
     if a["kind"] == "card":
         return f"- {a['id']} card waiting_user ({when}): {short(a['text'], width)} — close: {CLI} task done|todo {a['id']} --note \"...\""
+    if a["kind"] == "item":
+        return msg("items.line", id=a["id"], at=when, text=short(a["text"], width), cli=CLI, num=a["num"])
     return f"- {a['id']} {a['type'] or 'needs_user'} by {a['actor']} ({when}): {short(a['text'], width)}"
 
 
@@ -705,11 +744,15 @@ EN_DAY = r"(?:(?i:monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?|Mo
 UK_DAY = (r"(?:що)?(?:понеділ(?:ок|ка|ку|ки)|вівтор(?:ок|ка|ку|ки)|серед(?:а|у|и|ою|ам|ах)|четвер(?:га|гу|гом|ги)?|"
           r"п['’ʼ]?ятниц(?:я|ю|і|ею|ям|ях)|субот(?:а|у|и|ою|ам|ах)?|неділ(?:я|ю|і|ею|ям|ях))")
 ANY_DAY = rf"(?:{EN_DAY}|(?i:{UK_DAY}))"
+MARKUP = r"</?[A-Za-z][^<>]*>|<[@#!][^<>]*>"
+MARKUP_QUOTE = 2000
+MARKUP_SYNTAX = re.compile(r"<(?:[@#!]|(?:https?|mailto|ftp|tel|slack):)[^<>]*>|</?[A-Za-z][\w:.-]*"
+                           r"""(?:\s+(?:\[\([A-Za-z][\w:.@#-]*\)\]|\[[A-Za-z][\w:.@#-]*\]|\([A-Za-z][\w:.@#-]*\)|(?:[A-Za-z_:@]|[*#][A-Za-z])[\w:.@#-]*)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*/?>""")
 FACT_RULES = [
     ("pr", r"https?://github\.com/[\w.\-]+/[\w.\-]+/(?:pull|issues)/\d+"),
     ("jira", r"(?<=/browse/)[A-Z][A-Z0-9]+-\d+"),
     ("", r"https?://[^\s<>|)\]]+"),
-    ("", r"</?[A-Za-z][^<>]*>|<[@#!][^<>]*>"),
+    ("", MARKUP),
     ("cron", rf"(?<![^\s`'\"(]){CRON_FIELD}(?:[ \t]+{CRON_FIELD}){{4,5}}(?![^\s`'\".,;)])"),
     ("date", r"(?<![\w.\-/])(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})(?!\d)"),
     ("date", r"(?<![\w.\-/])(?P<d>\d{1,2})\.(?P<m>\d{1,2})\.(?P<y>\d{4})(?![\w.]\w)"),
@@ -748,6 +791,7 @@ def fact_now():
 def fact_hash(text):
     import hashlib
     return hashlib.sha256(norm(text).encode()).hexdigest()[:16]
+
 
 
 def fact_prep(text):
@@ -802,11 +846,41 @@ def fact_scan(text):
     s = fact_prep(text)
     if len(s) > FACT_MAX:
         return s, None
-    buf = s
+    inner = []
+    out = rule_scan(s, s, inner)
+    for a, part in inner:
+        for t in rule_scan(s[a:a + len(part)], part):
+            t["start"] += a
+            t["end"] += a
+            out.append(t)
+    urls = {t["text"].rsplit("/", 1)[-1] for t in out if t["kind"] == "pr" and t["text"].startswith("http")}
+    out = [t for t in out if not (t["kind"] == "pr" and "#" in t["text"] and t["text"].split("#")[1] in urls)]
+    out.sort(key=lambda t: t["start"])
+    return s, out
+
+
+def markup_end(s, start, end):
+    quote = None
+    for j in range(start, min(len(s), end + MARKUP_QUOTE)):
+        c = s[j]
+        if quote:
+            quote = None if c == quote else quote
+        elif c in "\"'":
+            quote = c
+        elif c == ">" and j >= end - 1:
+            return j + 1
+        elif c == "<" and j > start:
+            break
+    return end
+
+
+def rule_scan(s, buf, inner=None):
     out = []
     for kind, rx in FACT_RULES:
         spans = []
         for m in re.finditer(rx, buf):
+            if rx == MARKUP and inner is not None and not MARKUP_SYNTAX.fullmatch(s, m.start(), markup_end(s, m.start(), m.end())):
+                inner.append((m.start() + 1, buf[m.start() + 1:m.end() - 1]))
             extra = {}
             if kind == "date":
                 extra = date_tok(m)
@@ -830,10 +904,7 @@ def fact_scan(text):
             for a, b in spans:
                 chars[a:b] = " " * (b - a)
             buf = "".join(chars)
-    urls = {t["text"].rsplit("/", 1)[-1] for t in out if t["kind"] == "pr" and t["text"].startswith("http")}
-    out = [t for t in out if not (t["kind"] == "pr" and "#" in t["text"] and t["text"].split("#")[1] in urls)]
-    out.sort(key=lambda t: t["start"])
-    return s, out
+    return out
 
 
 def fact_tokens(text):
@@ -1046,7 +1117,13 @@ def observed_in(observed, text):
 
 def number_in(value, text):
     sign = "" if value[:1] in "-−" else r"(?<!(?<!\w)[-−])"
-    return re.search(r"(?<![\d.,])(?<!\d[.,])" + sign + r"0*" + re.escape(value) + r"(?!\d)(?![.,]\d)", text) is not None
+    return re.search(r"(?<![\d.,])(?<!\d[.,])" + sign + r"0*" + re.escape(value) + r"(?!\d)(?![.,]\d)(?![eE][+-]?\d)", text) is not None
+
+
+def token_shown(token, observed):
+    low = norm(observed).casefold()
+    values = re.findall(r"(?:(?<!\w)[-−])?\d+(?:[.,:]\d+)*", token)
+    return all(number_in(v, low) for v in values) if values else value_in(norm(token).casefold(), low)
 
 
 def source_problem(c, checked=(), under=None):
@@ -1070,9 +1147,7 @@ def source_problem(c, checked=(), under=None):
         observed = norm(c.get("observed")).casefold()
         if not observed_in(observed, raw):
             return f"observed is not in {p}: copy the line of the file that shows the fact"
-        token = norm(c.get("token")).casefold()
-        values = re.findall(r"(?:(?<!\w)[-−])?\d+(?:[.,:]\d+)*", token)
-        if not (all(number_in(v, observed) for v in values) if values else value_in(token, observed)):
+        if not token_shown(norm(c.get("token")), norm(c.get("observed"))):
             return f"observed does not show the value of \"{c.get('token')}\": copy the line of {p} that holds it"
     if kind == "slack" and not SLACK_LINK.fullmatch(source):
         return "a slack source is the Slack permalink of the message you read (https://<workspace>.slack.com/archives/<channel>/p<ts>)"
