@@ -64,15 +64,27 @@ if (( rc == 75 )); then
   fi
   if (( rc == 0 )); then
     echo "lock: acquired after $(( $(date +%s) - started ))s"
-    due || exit 0
   fi
 fi
 if (( rc != 0 )); then
   echo "lockf failed with exit $rc on $lock"
   exit 1
 fi
+due || exit 0
 cd "$workspace" || exit 1
-TEAM_RITUAL=$skill perl -e 'alarm 3600; exec @ARGV' "$claude_bin" -p "/$skill" --model "$model" --effort "$effort" --permission-mode auto --max-budget-usd "$budget" </dev/null 9>&-
-rc=$?
+out=$(mktemp "${TMPDIR:-/tmp}/ritual-$skill.XXXXXX") || exit 1
+trap 'rm -f "$out"' EXIT
+
+run() {
+  TEAM_RITUAL=$skill perl -e 'alarm 3600; exec @ARGV' "$claude_bin" -p "/$skill" --model "$1" --effort "$effort" --permission-mode auto --max-budget-usd "$budget" </dev/null >"$out" 2>&1 9>&-
+  rc=$?
+  cat "$out"
+}
+
+run "$model"
+if (( rc != 0 )) && [[ "$model" != opus ]] && grep -qE "You.ve hit your .*limit" "$out" && due; then
+  echo "retry: $model hit its usage limit, running $skill again with opus"
+  run opus
+fi
 echo "=== $(date '+%F %T') $skill exit $rc"
 exit $rc
