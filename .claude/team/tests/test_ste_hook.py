@@ -137,7 +137,8 @@ class WarnTest(Base):
         self.assertEqual({k: e[k] for k in ("tool", "kind", "decision")}, {"tool": "Agent", "kind": "brief", "decision": "warn"})
         self.assertEqual(set(e), {"tool", "kind", "words", "hard", "soft", "decision", "rules"})
         self.assertEqual(e["hard"], sum(e["rules"].values()))
-        self.assertEqual(e["rules"], {"H4": 5, "H5": 3})
+        self.assertEqual(e["rules"], {"H4": 5})
+        self.assertGreaterEqual(e["soft"], 3)
         self.assertNotIn("don't", json.dumps(e))
 
     def test_sendmessage_note_and_dm_recorded(self):
@@ -216,9 +217,9 @@ class DenyTest(Base):
         self.assertIn("H7", self.denied(self.agent(UKRAINIAN)))
 
     def test_below_threshold_is_warn(self):
-        out = self.agent(GOOD + " Then stop; wait.")
+        out = self.agent(GOOD + " Then stop. Don't wait.")
         self.assertIsNone(self.denied(out))
-        self.assertIn("H5", self.note(out))
+        self.assertIn("H4", self.note(out))
 
 
 class FailOpenTest(Base):

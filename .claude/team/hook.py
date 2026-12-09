@@ -4,6 +4,7 @@ import os
 import sys
 import time
 import traceback
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -11,6 +12,7 @@ import teamlib as T
 
 SKIP_CLAIM_PREFIXES = ("/tmp/", "/private/tmp/", "/private/var/folders/", "/var/folders/")
 LEAD_NAMES = {"lead", "main", "team-lead"}
+HOLD_FRESH = 120
 
 
 def ctx(event, text):
@@ -49,6 +51,8 @@ def target_of(tool, ti):
         return f"→ {ti.get('to')}"
     if tool == "Skill":
         return ti.get("skill")
+    if tool == "CronCreate":
+        return f"{ti.get('cron') or ''} {'once' if ti.get('recurring') is False else 'recurring'}".strip()
     return ""
 
 
@@ -72,7 +76,7 @@ def touch(con, me, inp, tool, ti):
         (T.now(), tool, target, me["agent_id"]),
     )
     T.emit(con, "tool", me["handle"], target, session=me["session"], agent_id=me["agent_id"], actor_type=me["type"],
-           target=tool, task=me.get("task"))
+           target=tool, task=me.get("task"), data={"tool_use_id": inp.get("tool_use_id")} if tool in WAKE_TOOLS + ("CronDelete",) else None)
 
 
 def on_spawn(con, me, inp, ti):
@@ -111,6 +115,51 @@ def on_dm(con, me, ti):
         return
     T.emit(con, "dm", me["handle"], text, session=me["session"], agent_id=me["agent_id"], actor_type=me["type"],
            target=norm_target(ti.get("to")), task=T.task_ref(text[:300]) or me.get("task"))
+
+
+def dm_target(con, me, to):
+    to = to.strip() if isinstance(to, str) else ""
+    if not to or norm_target(to) == "lead":
+        return None
+    return con.execute("SELECT * FROM agents WHERE session IS ? AND (handle=? OR name=? OR agent_id=?) ORDER BY started DESC LIMIT 1",
+                       (me["session"], to, to, to)).fetchone()
+
+
+def hold_dm(con, me, ti, use_id=None):
+    text = ti.get("message")
+    if not isinstance(text, str) or not text.strip() or ti.get("notify_when_idle"):
+        return None
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        row = dm_target(con, me, ti.get("to"))
+        if not row:
+            return None
+        busy = (row["name"] and row["agent_id"] != me["agent_id"] and row["status"] == "running" and row["last_tool"] != "SubagentHandback"
+                and (row["last_ts"] or 0) >= T.now() - HOLD_FRESH)
+        merged = use_id and con.execute("SELECT key FROM seen WHERE substr(key, 1, ?) = ? LIMIT 1",
+                                        (len(f"dmuse:{use_id}:"), f"dmuse:{use_id}:")).fetchone()
+        first = merged and con.execute("SELECT id, target FROM events WHERE id=?", (int(merged["key"].rsplit(":", 1)[1]),)).fetchone()
+        if first:
+            return first["id"], first["target"]
+        for r in con.execute("SELECT * FROM events WHERE kind='dm' AND session IS ? AND agent_id IS ? AND text=? AND json_valid(data) "
+                             "AND json_extract(data,'$.agent_id')=? ORDER BY id", (me["session"], me["agent_id"], text, row["agent_id"])):
+            if (use_id and load_data(r["data"]).get("tool_use_id") == use_id) or (busy and r["id"] > (row["cursor"] or 0)):
+                if use_id:
+                    T.once(con, f"dmuse:{use_id}:{r['id']}")
+                return r["id"], r["target"]
+        if not busy:
+            return None
+        eid = T.emit(con, "dm", me["handle"], text, session=me["session"], agent_id=me["agent_id"], actor_type=me["type"],
+                     target=row["handle"], task=T.task_ref(text[:300]) or me.get("task"),
+                     data={"hook_only": True, "agent_id": row["agent_id"], "tool_use_id": use_id})
+        return eid, row["handle"]
+    finally:
+        con.execute("COMMIT")
+
+
+def held_text(eid, handle):
+    return (f"Team harness: delivered, this is not an error. {handle} is busy, so the hook gives it this message as team chat #{eid} "
+            f"on its next tool call, or before it stops. Claude Code sends no second copy, so {handle} acts on it once. Do not send it again.")
 
 
 def on_edit(con, me, ti):
@@ -333,11 +382,34 @@ def on_bash(con, me, ti, cwd):
     return None
 
 
+PENDING = {}
+
+
 def inbox(con, me):
     con.execute("BEGIN IMMEDIATE")
     try:
-        return read_inbox(con, me)
-    finally:
+        box, upto = read_inbox(con, me)
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    if box is None:
+        if upto is not None:
+            set_cursor(con, me["agent_id"], upto)
+        con.execute("COMMIT")
+        return None
+    PENDING[me["agent_id"]] = upto
+    return box
+
+
+def set_cursor(con, aid, upto):
+    con.execute("UPDATE agents SET cursor=MAX(COALESCE(cursor,0), ?) WHERE agent_id=?", (upto, aid))
+
+
+def settle(con):
+    for aid, upto in PENDING.items():
+        set_cursor(con, aid, upto)
+    PENDING.clear()
+    if con.in_transaction:
         con.execute("COMMIT")
 
 
@@ -374,15 +446,19 @@ def turn_start(con, me):
     return r[0] or 0
 
 
+def hook_only(r):
+    return r["kind"] == "dm" and bool(load_data(r["data"]).get("hook_only"))
+
+
 def chat_line(r):
-    how = "DM; the same message arrives again natively when your turn ends, act on it once" if r["kind"] == "dm" else r["kind"]
+    how = r["kind"] if r["kind"] != "dm" else "DM" if hook_only(r) else "DM; the same message arrives again natively when your turn ends, act on it once"
     return f"[team chat #{r['id']}] {r['actor']} → {r['target'] or 'all'} ({how}{', ' + r['task'] if r['task'] else ''}): {(r['text'] or '').strip()}"
 
 
 def read_inbox(con, me):
     row = T.agent_row(con, me["agent_id"])
     if not row:
-        return None
+        return None, None
     top = T.max_event(con)
     rows = pending_rows(con, me, row, top, 200)
     floor = turn_start(con, me)
@@ -390,7 +466,10 @@ def read_inbox(con, me):
     reply = f"Reply only if you have something useful: {T.CLI} say --as {me['handle']} --to <handle> --kind answer \"...\""
     lines, used = [], len(reply)
     for r in rows:
-        if (r["target"] in LEAD_NAMES and not me["lead"]) or '"backfill": true' in (r["data"] or "") or (r["kind"] == "dm" and r["id"] < floor):
+        only = hook_only(r)
+        if (r["target"] in LEAD_NAMES and not me["lead"]) or '"backfill": true' in (r["data"] or "") or (r["kind"] == "dm" and r["id"] < floor and not only):
+            continue
+        if only and load_data(r["data"]).get("agent_id") not in (None, me["agent_id"]):
             continue
         line = chat_line(r)
         if used + len(line) + 1 > T.INBOX_BUDGET:
@@ -402,15 +481,30 @@ def read_inbox(con, me):
             line = line[:keep] + tail.format(keep)
         lines.append(line)
         used += len(line) + 1
-    con.execute("UPDATE agents SET cursor=MAX(COALESCE(cursor,0), ?) WHERE agent_id=?", (upto, me["agent_id"]))
-    if not lines:
-        return None
-    return "\n".join(lines + [reply])
+    return ("\n".join(lines + [reply]) if lines else None), upto
+
+
+def held_dms(con, me, row, after):
+    direct = direct_names(me, row)
+    marks = ",".join("?" * len(direct))
+    return [r for r in con.execute(f"SELECT * FROM events WHERE id>? AND kind='dm' AND target IN ({marks}) AND session IS ? "
+                                   f"AND COALESCE(actor,'')<>? ORDER BY id", (after, *direct, me["session"], me["handle"]))
+            if hook_only(r) and load_data(r["data"]).get("agent_id") in (None, me["agent_id"])]
+
+
+def held_dm(con, me, row):
+    held = held_dms(con, me, row, row["cursor"] or 0)
+    return held[0] if held and T.once(con, f"stopdm:{me['agent_id']}:{held[0]['id']}:{row['cursor'] or 0}") else None
 
 
 def stop_block(con, inp, row):
     me = T.identity(con, inp)
-    if inp.get("stop_hook_active") or not row["name"] or row["last_tool"] == "SubagentHandback" or me["lead"]:
+    if not row["name"] or me["lead"]:
+        return None
+    held = held_dm(con, me, row)
+    if held:
+        return hold_reply(con, me, held)
+    if inp.get("stop_hook_active") or row["last_tool"] == "SubagentHandback":
         return None
     direct = direct_names(me, row)
     marks = ",".join("?" * len(direct))
@@ -421,8 +515,18 @@ def stop_block(con, inp, row):
     ).fetchone()
     if not hit or not T.once(con, f"stopblock:{me['agent_id']}:{turn_start(con, me)}"):
         return None
+    return hold_reply(con, me, hit)
+
+
+def hold_reply(con, me, hit):
     box = inbox(con, me) or ""
-    if (T.agent_row(con, me["agent_id"])["cursor"] or 0) < hit["id"]:
+    row = T.agent_row(con, me["agent_id"])
+    upto = PENDING.get(me["agent_id"], row["cursor"] or 0)
+    held = {r["id"] for r in held_dms(con, me, row, upto)}
+    if held:
+        box += (f"\nMore team chat for you is queued; it arrives on your next tool call, or when you stop. "
+                f"Read it now: {T.CLI} read {' '.join(map(str, sorted(held | ({hit['id']} if hit['id'] > upto else set()))))}")
+    elif hit["id"] > upto:
         box += f"\nMore team chat for you is queued; it arrives on your next tool call. The one that stopped you: {T.CLI} read {hit['id']}"
     return {"decision": "block", "reason": "Team chat addressed to you arrived before you stopped. Read it and act if it asks you to:\n" + box.strip()}
 
@@ -464,6 +568,9 @@ def pre_tool(con, inp):
         if verdict and verdict[0] == "deny":
             return deny(verdict[1])
         notes += [verdict[1]] if verdict else []
+        held = T.fail_open(con, me, hold_dm, ti, inp.get("tool_use_id"), gate="dm") if T.dm_hold_mode() == "on" else None
+        if held:
+            return deny("\n".join([held_text(*held)] + notes))
         on_dm(con, me, ti)
     elif tool in T.EDIT_TOOLS:
         gate = T.fail_open(con, me, T.scope_write_check, tool, ti, gate="security")
@@ -766,6 +873,18 @@ def parse_verdict(text):
 
 
 def subagent_stop(con, inp):
+    try:
+        return agent_stop(con, inp)
+    except BaseException:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        PENDING.clear()
+        con.execute("UPDATE agents SET status='done', stopped=?, last_ts=? WHERE agent_id=? AND status='running'",
+                    (T.now(), T.now(), inp.get("agent_id")))
+        raise
+
+
+def agent_stop(con, inp):
     aid = inp.get("agent_id")
     row = T.agent_row(con, aid)
     if not row:
@@ -786,7 +905,17 @@ def subagent_stop(con, inp):
     handed = row["result"] if row["last_tool"] == "SubagentHandback" else ""
     res = handed or inp.get("last_assistant_message") or T.last_reply(inp.get("agent_transcript_path"))
     t = T.now()
-    con.execute("UPDATE agents SET status='done', stopped=?, last_ts=?, result=? WHERE agent_id=?", (t, t, res[:4000], aid))
+    me = T.identity(con, inp)
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        row = T.agent_row(con, aid)
+        late = held_dm(con, me, row) if row["name"] else None
+        if not late:
+            con.execute("UPDATE agents SET status='done', stopped=?, last_ts=?, result=? WHERE agent_id=?", (t, t, res[:4000], aid))
+    finally:
+        con.execute("COMMIT")
+    if late:
+        return hold_reply(con, me, late)
     con.execute("DELETE FROM claims WHERE agent_id=?", (aid,))
     verdict = parse_verdict(res) if row["type"] in ("reviewer", "codex") else None
     T.emit(con, "stop", row["handle"], T.short(first_line(res), 300), session=row["session"], agent_id=aid, actor_type=row["type"],
@@ -905,6 +1034,24 @@ HEAD_MARK = re.compile(r"^\s{0,3}#{1,6}\s+")
 LATER_FROM = re.compile(r"^[*_\s]*(?:(?:пізніше|потім|згодом)\s+від\s+тебе|later\s+from\s+you)(?!\w)", re.I)
 HEAD_LATER = re.compile(r"^\W*(?:що від тебе|від тебе|на тобі|твій крок|what i need from you|your steps?)[*_\s]*(?:пізніше|потім|згодом|later)(?!\w)(?!\s+(?:сьогодні|today))", re.I)
 USER_NOTIFY = {"permission_prompt", "elicitation_dialog"}
+DRAFT_ITEM = re.compile(r"(?<!\w)(?:відправ(?:и|те)?|надішли(?:те)?|send)\s+(?:\S+\s+){0,2}?(?:чернетк\w*|drafts?)(?!\w)", re.I)
+WAIT_WHO = r"(?P<who>[A-ZА-ЯІЇЄҐ][\w'’-]*)"
+COLLEAGUE_WAIT = [
+    re.compile(r"(?<!\w)(?i:чека\w*)\s+(?:(?i:на)\s+)?(?i:відповід\w*)\s+(?:(?i:від)\s+)?" + WAIT_WHO),
+    re.compile(r"(?<!\w)" + WAIT_WHO + r"\s+(?:(?i:ще|досі|поки)\s+)?(?i:не)\s+(?i:відповів\w*)"),
+    re.compile(r"(?<!\w)(?i:waiting\s+(?:for|on))\s+" + WAIT_WHO + r"(?:['’]s)?\s+(?i:reply|answer|response)"),
+    re.compile(r"(?<!\w)(?i:waiting\s+for\s+(?:an?\s+|the\s+)?(?:reply|answer|response)\s+from)\s+" + WAIT_WHO),
+    re.compile(r"(?<!\w)" + WAIT_WHO + r"\s+(?i:has\s+not|hasn['’]t)\s+(?i:replied|answered)"),
+]
+NOT_COLLEAGUE = {"codex", "claude", "ci", "reviewer", "рев'юер", "рев’юер", "агент", "інженер", "ти", "you", "i", "я", "lead", "лід", "ніхто",
+                 "nobody", "сервер", "server", "github", "gitlab", "jira", "slack", "dependabot", "vault", "opus", "sonnet", "haiku", "fable",
+                 "mythos", "бот", "bot", "api"}
+ITEM_CLOSED = re.compile(r"(?i)(?:від\s+тебе\s+(?:нічого|не\s+треба|не\s+потрібно)|нічого\s+(?:не\s+треба\s+|не\s+потрібно\s+)?від\s+тебе|"
+                         r"nothing\s+(?:is\s+)?(?:needed\s+)?from\s+you|no\s+action\s+(?:is\s+)?needed\s+from\s+you)")
+WAKE_TOOLS = ("ScheduleWakeup", "CronCreate")
+WAIT_NEGATED = re.compile(r"(?i)(?:(?<!\w)(?:no\s+longer|not|не)|n['’]t)\s+$")
+JOB_LIFE = 7 * 86400
+JOB_ID = re.compile(r"\bjob ([0-9a-f]{6,})\b")
 DONE_WORDS = re.compile(r"(?<!\w)(?<!не )(?<!not )(?:зробив|зробила|апрувнув|апрувнула|апрувед|відправив|відправила|залогінився|залогінилась|запустив|запустила|видалив|видалила|додав|додала|готово|done|approved|sent)(?!\w)", re.I)
 SENTENCE_END = re.compile(r"[.!?\n]")
 
@@ -1231,15 +1378,150 @@ def user_asks(text):
     return None
 
 
+def unfenced_lines(text):
+    fence = None
+    for line in (text or "").splitlines():
+        fm = FENCE.match(line)
+        if fence:
+            if fm and fm.group(1)[0] == fence[0] and len(fm.group(1)) >= len(fence) and not fm.group(2).strip():
+                fence = None
+            continue
+        if fm:
+            fence = fm.group(1)
+            continue
+        yield line
+
+
+def colleague_wait(text):
+    for line in unfenced_lines(text):
+        for rx in COLLEAGUE_WAIT:
+            for m in rx.finditer(line):
+                if WAIT_NEGATED.search(line[:m.start()]):
+                    continue
+                who = re.sub(r"['’]s$", "", m.group("who")).casefold()
+                parts = [w for w in re.split(r"[-–]", who) if w]
+                if not any(w in NOT_COLLEAGUE or any(len(n) > 3 and w.startswith(n) for n in NOT_COLLEAGUE) for w in parts) \
+                        and not any(ch.isdigit() for ch in who):
+                    return m.group(0)
+    return None
+
+
+def last_turn_end(con, lid):
+    return con.execute("SELECT COALESCE(MAX(id),0) FROM events WHERE kind='tool' AND target='Stop' AND agent_id=?", (lid,)).fetchone()[0]
+
+
+def result_text(content):
+    if isinstance(content, list):
+        return "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
+    return str(content or "")
+
+
+def wake_log(path):
+    if not path:
+        return None
+    try:
+        with open(path, errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    uses, results = {}, {}
+    for line in lines:
+        if not (('"tool_use"' in line and any(f'"{n}"' in line for n in WAKE_TOOLS + ("CronDelete",))) or
+                ('"tool_result"' in line and any(i in line for i in uses))):
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        content = (rec.get("message") or {}).get("content") if isinstance(rec, dict) else None
+        for b in content if isinstance(content, list) else []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use" and b.get("name") in WAKE_TOOLS + ("CronDelete",) and b.get("id"):
+                uses[b["id"]] = (b["name"], b.get("input") if isinstance(b.get("input"), dict) else {})
+            elif b.get("type") == "tool_result" and b.get("tool_use_id") in uses:
+                results[b["tool_use_id"]] = (bool(b.get("is_error")), result_text(b.get("content")), record_time(rec))
+    return uses, results
+
+
+def record_time(rec):
+    try:
+        return datetime.fromisoformat(str(rec.get("timestamp")).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def woken_by_log(con, lid, log):
+    uses, results = log
+    ok = {i: text for i, (error, text, _) in results.items() if not error}
+    cancelled = {str(uses[i][1].get("id")) for i in ok if uses[i][0] == "CronDelete"}
+
+    def alive(i):
+        job = JOB_ID.search(ok[i]) if uses[i][0] == "CronCreate" else None
+        return not job or job.group(1) not in cancelled
+
+    marks = ",".join("?" * len(WAKE_TOOLS))
+    turn = [load_data(r["data"]).get("tool_use_id") for r in con.execute(
+        f"SELECT data FROM events WHERE id>? AND kind='tool' AND agent_id=? AND target IN ({marks})", (last_turn_end(con, lid), lid, *WAKE_TOOLS))]
+    if any(i not in results or (i in ok and alive(i)) for i in turn):
+        return True
+    return any(uses[i][0] == "CronCreate" and "recurring" in ok[i].lower() and alive(i) and (results[i][2] or T.now()) > T.now() - JOB_LIFE
+               for i in ok)
+
+
+def woken(con, lid, path=None):
+    log = wake_log(path)
+    if log is not None:
+        return woken_by_log(con, lid, log)
+    marks = ",".join("?" * len(WAKE_TOOLS))
+    if con.execute(f"SELECT 1 FROM events WHERE id>? AND kind='tool' AND agent_id=? AND target IN ({marks}) LIMIT 1",
+                   (last_turn_end(con, lid), lid, *WAKE_TOOLS)).fetchone():
+        return True
+    return bool(con.execute("SELECT 1 FROM events WHERE kind='tool' AND agent_id=? AND target='CronCreate' AND text LIKE '%recurring' LIMIT 1",
+                            (lid,)).fetchone())
+
+
+def wake_due(con, me, text, ask, path=None):
+    draft = ask and any(not WAIT_NEGATED.search(ask[:m.start()]) for m in DRAFT_ITEM.finditer(ask))
+    what = (["«відправ чернетку»"] if draft else []) + [f"«{w}»" for w in [colleague_wait(text)] if w]
+    if not what or woken(con, me["agent_id"], path):
+        return None
+    return " + ".join(what)
+
+
+def carried_ask(con, me):
+    r = con.execute("SELECT data FROM events WHERE id>? AND kind='guard' AND agent_id=? AND json_valid(data) AND json_extract(data,'$.gate')='wakeup' "
+                    "AND json_extract(data,'$.ask') IS NOT NULL ORDER BY id DESC LIMIT 1", (last_turn_end(con, me["agent_id"]), me["agent_id"])).fetchone()
+    return load_data(r["data"]).get("ask") if r else None
+
+
+def wake_text(what):
+    return (f"Team harness: this turn ends with {what} and no wake-up. Set one now: CronCreate (one run in about 10 minutes, "
+            f"or every 10 minutes while the answer is open) or ScheduleWakeup. Then end the turn with one short line. "
+            f"The «Що від тебе» item stays open.")
+
+
 def stop(con, inp):
     if inp.get("agent_id"):
         return None
     session = inp.get("session_id")
     lid = T.lead_id(session)
-    con.execute("UPDATE agents SET status='idle', last_ts=? WHERE agent_id=?", (T.now(), lid))
-    T.emit(con, "tool", "lead", T.msg("turn.end"), session=session, agent_id=lid, actor_type="team-lead", target="Stop")
+    me = T.identity(con, inp)
     text = inp.get("last_assistant_message") or T.last_reply(inp.get("transcript_path"))
     ask = user_asks(text)
+    if inp.get("stop_hook_active") and not ask and not ITEM_CLOSED.search(text or "") and not any(heading(l) for l in unfenced_lines(text)):
+        ask = T.fail_open(con, me, carried_ask, gate="wakeup")
+    if not inp.get("stop_hook_active") and not os.environ.get("TEAM_RITUAL"):
+        what = T.fail_open(con, me, wake_due, text, ask, inp.get("transcript_path"), gate="wakeup")
+        if what:
+            T.emit(con, "guard", "lead", T.msg("guard.wakeup", what=what), session=session, agent_id=lid, actor_type="team-lead",
+                   data={"gate": "wakeup", "what": what, "ask": ask})
+            if ask:
+                T.emit(con, "needs_user", "lead", T.short(ask, 300), session=session, agent_id=lid, actor_type="team-lead",
+                       data={"message": ask[:1500], "type": "lead_ask"})
+            return {"decision": "block", "reason": wake_text(what)}
+    con.execute("UPDATE agents SET status='idle', last_ts=? WHERE agent_id=?", (T.now(), lid))
+    T.emit(con, "tool", "lead", T.msg("turn.end"), session=session, agent_id=lid, actor_type="team-lead", target="Stop")
     if ask:
         T.emit(con, "needs_user", "lead", T.short(ask, 300), session=session, agent_id=lid, actor_type="team-lead",
                data={"message": ask[:1500], "type": "lead_ask"})
@@ -1297,12 +1579,15 @@ def main():
     if not handler:
         return
     con = T.connect()
+    PENDING.clear()
     try:
         out = handler(con, inp)
+        if out:
+            sys.stdout.write(json.dumps(out))
+            sys.stdout.flush()
+        settle(con)
     finally:
         con.close()
-    if out:
-        sys.stdout.write(json.dumps(out, ensure_ascii=False))
 
 
 if __name__ == "__main__":

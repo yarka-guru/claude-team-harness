@@ -3,8 +3,8 @@ import sys
 from pathlib import Path
 
 KINDS = ("brief", "chat", "doc")
-RULES = [("H4", "contraction", re.compile(r"\b[A-Za-z]+['’](?:t|s|re|ve|ll|d|m)\b", re.I)),
-         ("H5", "semicolon", re.compile(r";"))]
+RULES = [("H4", "contraction", re.compile(r"\b[A-Za-z]+['’](?:t|s|re|ve|ll|d|m)\b", re.I))]
+SOFT = [("H5", "semicolon", re.compile(r";"))]
 NONLATIN = re.compile(r"[^\W\d_A-Za-z]")
 WORD = re.compile(r"[A-Za-z0-9]+(?:['’][A-Za-z]+)?")
 
@@ -25,8 +25,9 @@ def check(text, kind="brief", data_dir=None):
     if first and kind != "chat":
         hard.append(finding(text, "H7", "not English", first))
     hard.sort(key=lambda f: (f["line"], f["col"]))
+    soft = [finding(text, rule, tag, m) for rule, tag, rx in SOFT for m in rx.finditer(text)]
     sentences = len([s for s in re.split(r"[.!?]+(?:\s+|$)", text) if s.strip()])
-    return {"kind": kind, "words": len(WORD.findall(text)), "sentences": sentences, "hard": hard, "soft": [], "error": None}
+    return {"kind": kind, "words": len(WORD.findall(text)), "sentences": sentences, "hard": hard, "soft": soft, "error": None}
 
 
 def summary(result):
