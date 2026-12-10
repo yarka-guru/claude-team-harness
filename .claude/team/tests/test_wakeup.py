@@ -71,7 +71,7 @@ class Base(unittest.TestCase):
     def open_asks(self):
         con = T.connect()
         try:
-            return [a["text"] for a in T.open_asks(con, SESSION) if a["kind"] == "ask"]
+            return [a["text"] for a in T.open_asks(con, SESSION) if a["kind"] in ("ask", "item")]
         finally:
             con.close()
 

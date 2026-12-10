@@ -158,6 +158,18 @@ def cmd_read(con, args):
 
 def cmd_needs(con, args):
     session = None if args.all else (args.session or os.environ.get("CLAUDE_CODE_SESSION_ID"))
+    if args.action == "close":
+        items = {i["id"]: i for i in T.open_items(con, session)}
+        wanted = list(items) if args.ids == ["all"] else [int(x.lstrip("#")) for x in args.ids if x.lstrip("#").isdigit()]
+        if not wanted:
+            raise SystemExit(T.msg("items.ids"))
+        for n in wanted:
+            if n not in items:
+                print(T.msg("items.missing", n=n))
+                continue
+            T.emit(con, "ask_close", actor_of(args), items[n]["text"], session=items[n]["session"], data={"item": n, "by": actor_of(args)})
+            print(T.msg("items.closed", n=n, text=T.short(items[n]["text"], 120)))
+        return
     asks = T.open_asks(con, session)
     if not asks:
         print("nothing open")
@@ -533,7 +545,10 @@ def main():
     s.add_argument("--all", action="store_true", help="include tool activity")
     s = sub.add_parser("read", help="print team chat or DM messages in full by id")
     s.add_argument("ids", nargs="+")
-    s = sub.add_parser("needs", help="open «Потрібен ти» items: unanswered asks and waiting_user cards")
+    s = sub.add_parser("needs", help="open «Потрібен ти» items: unanswered asks and waiting_user cards; close <id|all> closes open items")
+    s.add_argument("action", nargs="?", choices=["close"])
+    s.add_argument("ids", nargs="*")
+    s.add_argument("--as", dest="as_")
     s.add_argument("--session", help="asks of this session (default: the current session)")
     s.add_argument("--all", action="store_true", help="asks of every session")
     s.add_argument("--width", type=int, default=200)

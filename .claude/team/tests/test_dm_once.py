@@ -26,7 +26,7 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         self.patches = [mock.patch.object(T, "DB", self.dir / "team.db"), mock.patch.object(T, "STATE", self.dir),
-                        mock.patch.dict(os.environ, {"TEAM_DM_HOLD": "on"})]
+                        mock.patch.object(T, "FACT_DIR", self.dir / "factcheck"), mock.patch.dict(os.environ, {"TEAM_DM_HOLD": "on"})]
         for p in self.patches:
             p.start()
         self.add("aeng1", "eng1")
@@ -66,13 +66,23 @@ class Base(unittest.TestCase):
         return h.get("permissionDecisionReason") if h.get("permissionDecision") == "deny" else None
 
     def tool(self, aid):
-        out = self.run_hook({"hook_event_name": "PreToolUse", "session_id": SESSION, "agent_id": aid, "tool_name": "Bash",
-                             "tool_use_id": "tu-b", "tool_input": {"command": "ls"}}) or {}
+        inp = {"hook_event_name": "PreToolUse", "session_id": SESSION, "tool_name": "Bash", "tool_use_id": "tu-b", "tool_input": {"command": "ls"}}
+        if aid:
+            inp["agent_id"] = aid
+        out = self.run_hook(inp) or {}
         return (out.get("hookSpecificOutput") or {}).get("additionalContext") or ""
 
     def stop(self, aid, active=False):
         return self.run_hook({"hook_event_name": "SubagentStop", "session_id": SESSION, "agent_id": aid, "stop_hook_active": active,
                               "last_assistant_message": "All parts are done."})
+
+    def age(self, seconds, aid="aeng1"):
+        con = T.connect()
+        try:
+            con.execute("UPDATE events SET ts=ts-? WHERE kind='dm'", (seconds,))
+            con.execute("UPDATE agents SET last_ts=last_ts-? WHERE agent_id=?", (seconds, aid))
+        finally:
+            con.close()
 
     def status(self, aid):
         con = T.connect()
@@ -243,6 +253,315 @@ class ReviewRoundTest(Base):
         got = self.tool("aeng1")
         self.assertIn("First: fix A.", got)
         self.assertIn("Second: fix B.", got)
+
+
+class SafeRuleTest(Base):
+    def broken(self, inp):
+        pipe = mock.Mock()
+        pipe.write.side_effect = BrokenPipeError()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(inp))), mock.patch("sys.stdout", pipe), self.assertRaises(BrokenPipeError):
+            hook.main()
+
+
+    def test_changed_text_under_a_merged_id_is_not_lost(self):
+        self.send("eng1", "Review A", use_id="u1")
+        self.send("eng1", "Review A", use_id="u2")
+        self.assertEqual(self.tool("aeng1").count("Review A"), 1)
+        why = self.denied(self.send("eng1", "Review B", use_id="u2"))
+        self.assertTrue(why is None or "Review B" in self.tool("aeng1"))
+
+    def test_failed_stop_output_holds_again(self):
+        self.tool("aeng1")
+        self.send("eng1")
+        self.broken({"hook_event_name": "SubagentStop", "session_id": SESSION, "agent_id": "aeng1", "stop_hook_active": False,
+                     "last_assistant_message": "All parts are done."})
+        out = self.stop("aeng1", active=True)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn(TEXT, out["reason"])
+
+    def test_undelivered_message_goes_back_to_the_sender(self):
+        self.tool("aeng1")
+        self.send("eng1")
+        self.broken({"hook_event_name": "SubagentStop", "session_id": SESSION, "agent_id": "aeng1", "stop_hook_active": False,
+                     "last_assistant_message": "All parts are done."})
+        self.age(hook.HOLD_FRESH + 30)
+        note = self.tool(None)
+        self.assertIn("did not reach eng1", note)
+        self.assertIn(TEXT, note)
+        self.assertNotIn("did not reach eng1", self.tool(None))
+        self.assertIsNone(self.denied(self.send("eng1")))
+
+    def test_denied_last_call_still_bounces(self):
+        self.tool("aeng1")
+        self.send("eng1")
+        out = self.run_hook({"hook_event_name": "PreToolUse", "session_id": SESSION, "agent_id": "aeng1", "tool_use_id": "tu-g",
+                             "tool_name": "mcp__plugin_slack_slack__slack_send_message", "tool_input": {"channel_id": "C1", "message": "Deploy on 2026-01-20"}})
+        self.assertIsNotNone(self.denied(out or {}))
+        self.age(3600)
+        note = self.tool(None)
+        self.assertIn("did not reach eng1", note)
+
+    def test_lead_gets_the_bounce_of_a_stopped_teammate_sender(self):
+        self.tool("aeng2")
+        self.tool("aeng1")
+        self.assertIsNotNone(self.denied(self.send("eng2", agent="aeng1")))
+        self.stop("aeng1")
+        self.age(600, "aeng2")
+        note = self.tool(None)
+        self.assertIn("did not reach eng2", note)
+        self.assertIn("eng1", note)
+        self.assertIn(TEXT, note)
+        self.assertIsNone(self.denied(self.send("eng2")))
+
+    def test_running_teammate_sender_gets_its_own_bounce(self):
+        self.tool(None)
+        self.tool("aeng2")
+        self.tool("aeng1")
+        self.send("eng2", agent="aeng1")
+        self.age(600, "aeng2")
+        self.assertIn("did not reach eng2", self.tool("aeng1"))
+        self.assertIn("did not reach eng2", self.tool(None))
+
+    def test_lead_stop_shows_the_bounce(self):
+        self.tool("aeng1")
+        self.send("eng1")
+        con = T.connect()
+        con.execute("UPDATE agents SET status='done' WHERE agent_id='aeng1'")
+        con.close()
+        out = self.run_hook({"hook_event_name": "Stop", "session_id": SESSION, "stop_hook_active": False, "last_assistant_message": "Done."})
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("did not reach eng1", out["reason"])
+        self.assertIsNone(self.run_hook({"hook_event_name": "Stop", "session_id": SESSION, "stop_hook_active": True, "last_assistant_message": "ok"}))
+
+    def test_bounce_block_keeps_the_ask(self):
+        self.tool(None)
+        self.tool("aeng1")
+        self.send("eng1")
+        con = T.connect()
+        con.execute("UPDATE agents SET status='done' WHERE agent_id='aeng1'")
+        con.close()
+        out = self.run_hook({"hook_event_name": "Stop", "session_id": SESSION, "stop_hook_active": False,
+                             "last_assistant_message": "Звіт.\n\n**Що від тебе**\n1. Апрувни PR https://github.com/o/r/pull/9"})
+        self.assertEqual(out["decision"], "block")
+        self.run_hook({"hook_event_name": "Stop", "session_id": SESSION, "stop_hook_active": True, "last_assistant_message": "Переслав повідомлення eng1."})
+        con = T.connect()
+        try:
+            self.assertEqual([i["text"] for i in T.open_items(con, SESSION)], ["Апрувни PR https://github.com/o/r/pull/9"])
+            self.assertTrue(any("pull/9" in a["text"] for a in T.open_asks(con, SESSION) if a["kind"] in ("ask", "item")))
+        finally:
+            con.close()
+
+    def test_target_stop_with_a_held_message_bounces_at_once(self):
+        self.tool("aeng1")
+        self.send("eng1")
+        con = T.connect()
+        dm = con.execute("SELECT id FROM events WHERE kind='dm'").fetchone()[0]
+        T.once(con, f"stopdm:aeng1:{dm}:{T.agent_row(con, 'aeng1')['cursor'] or 0}")
+        con.close()
+        self.assertIsNone(self.stop("aeng1"))
+        self.assertEqual(self.status("aeng1"), "done")
+        con = T.connect()
+        blockers = [r["text"] for r in con.execute("SELECT text FROM events WHERE kind='blocker' AND target='lead'")]
+        con.close()
+        self.assertEqual(len(blockers), 1)
+        self.assertIn(TEXT, blockers[0])
+
+    def test_notification_runs_the_check(self):
+        self.tool("aeng1")
+        self.send("eng1")
+        con = T.connect()
+        con.execute("UPDATE agents SET status='done' WHERE agent_id='aeng1'")
+        con.close()
+        self.run_hook({"hook_event_name": "Notification", "session_id": SESSION, "notification_type": "idle_prompt", "message": "x"})
+        con = T.connect()
+        self.assertEqual(len(con.execute("SELECT * FROM events WHERE kind='blocker' AND target='lead'").fetchall()), 1)
+        con.close()
+
+    def test_stopped_target_returns_the_message_at_once(self):
+        self.tool("aeng1")
+        self.send("eng1")
+        con = T.connect()
+        con.execute("UPDATE agents SET status='done' WHERE agent_id='aeng1'")
+        con.close()
+        self.assertIn("did not reach eng1", self.tool(None))
+
+    def test_target_with_a_lead_name_goes_native(self):
+        self.add("amain0001", "main")
+        self.assertIsNone(self.denied(self.send("amain0001")))
+        self.assertFalse(any(d["data"].get("hook_only") for d in self.dms()))
+
+    def test_sender_output_failure_leaves_no_hook_copy(self):
+        self.broken({"hook_event_name": "PreToolUse", "session_id": SESSION, "tool_name": "SendMessage", "tool_use_id": "tu-x",
+                     "tool_input": {"to": "eng1", "message": TEXT, "summary": "s"}})
+        self.assertFalse(any(d["data"].get("hook_only") for d in self.dms()))
+        self.assertNotIn(TEXT, self.tool("aeng1"))
+
+
+class CodexH5Test(Base):
+    def held(self):
+        self.tool(None)
+        self.tool("aeng1")
+        self.assertIsNotNone(self.denied(self.send("eng1", "Check Orion", agent=None)))
+
+    def blockers(self, target="lead"):
+        con = T.connect()
+        try:
+            return [r["text"] for r in con.execute("SELECT text FROM events WHERE kind='blocker' AND target=? ORDER BY id", (target,))]
+        finally:
+            con.close()
+
+    def test_unread_message_older_than_a_day_still_bounces(self):
+        self.held()
+        con = T.connect()
+        con.execute("UPDATE events SET ts=ts-86400 WHERE kind='dm'")
+        con.execute("UPDATE agents SET last_ts=last_ts-86400 WHERE agent_id='aeng1'")
+        con.close()
+        self.tool(None)
+        self.assertEqual(len(self.blockers()), 1)
+
+    def test_target_with_the_sender_handle_goes_native(self):
+        self.add("aworkerA", "worker")
+        self.add("aworkerB", None)
+        con = T.connect()
+        con.execute("UPDATE agents SET handle='worker' WHERE agent_id='aworkerB'")
+        con.execute("UPDATE agents SET name='worker2' WHERE agent_id='aworkerB'")
+        con.close()
+        self.assertIsNone(self.denied(self.send("aworkerB", "Check Orion", agent="aworkerA")))
+
+    def test_session_end_reports_an_unread_hold(self):
+        self.held()
+        self.run_hook({"hook_event_name": "SessionEnd", "session_id": SESSION, "reason": "exit"})
+        self.assertEqual(len(self.blockers()), 1)
+        self.assertIn("Check Orion", self.blockers()[0])
+
+    def test_failed_blocker_write_retries(self):
+        self.held()
+        con = T.connect()
+        con.execute("UPDATE agents SET status='done' WHERE agent_id='aeng1'")
+        con.close()
+        real = T.emit
+
+        def broken(con, kind, *a, **k):
+            if kind == "blocker":
+                raise RuntimeError("disk")
+            return real(con, kind, *a, **k)
+
+        with mock.patch.object(T, "emit", broken):
+            self.tool(None)
+        self.assertEqual(self.blockers(), [])
+        self.tool(None)
+        self.assertEqual(len(self.blockers()), 1)
+
+    def test_teammate_notification_keeps_its_notice(self):
+        self.tool("aeng2")
+        self.tool("aeng1")
+        self.send("eng2", "Check Orion", agent="aeng1")
+        self.age(600, "aeng2")
+        self.run_hook({"hook_event_name": "Notification", "session_id": SESSION, "agent_id": "aeng1", "notification_type": "idle_prompt",
+                       "message": "x"})
+        self.assertIn("did not reach eng2", self.tool("aeng1"))
+
+    def test_teammate_sender_stop_reads_its_bounce_once(self):
+        self.tool("aeng2")
+        self.tool("aeng1")
+        self.send("eng2", "Check Orion", agent="aeng1")
+        self.age(600, "aeng2")
+        stop = {"hook_event_name": "SubagentStop", "session_id": SESSION, "agent_id": "aeng1", "stop_hook_active": False, "last_assistant_message": "Done."}
+        out = self.run_hook(dict(stop))
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("did not reach eng2", out["reason"])
+        self.assertIn("Check Orion", out["reason"])
+        self.assertIsNone((self.run_hook(dict(stop, stop_hook_active=True)) or {}).get("decision"))
+
+    def switch_off(self):
+        p = mock.patch.dict(os.environ, {"TEAM_DM_HOLD": "off"})
+        p.start()
+        self.patches.append(p)
+
+    def test_trial_switched_off_stop_gets_the_held_text(self):
+        self.held()
+        self.switch_off()
+        out = self.run_hook({"hook_event_name": "SubagentStop", "session_id": SESSION, "agent_id": "aeng1", "stop_hook_active": False,
+                             "last_assistant_message": "Done."})
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("Check Orion", out["reason"])
+
+    def test_trial_switched_off_tool_call_gets_the_held_text(self):
+        self.held()
+        self.switch_off()
+        self.assertIn("Check Orion", self.tool("aeng1"))
+
+    def test_trial_switched_off_lost_text_bounces(self):
+        self.held()
+        self.switch_off()
+        self.age(600)
+        self.tool(None)
+        self.assertEqual(len(self.blockers()), 1)
+        self.assertIn("Check Orion", self.blockers()[0])
+
+    def test_full_inbox_still_shows_the_bounce_once(self):
+        self.held()
+        con = T.connect()
+        T.emit(con, "say", "eng2", "A" * 7900, session=SESSION, target="lead")
+        con.execute("UPDATE agents SET status='done' WHERE agent_id='aeng1'")
+        con.close()
+        stop = {"hook_event_name": "Stop", "session_id": SESSION, "stop_hook_active": False, "last_assistant_message": "Done."}
+        out = self.run_hook(dict(stop))
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("did not reach eng1", out["reason"])
+        self.assertIn("Check Orion", out["reason"])
+        self.assertIsNone((self.run_hook(dict(stop, stop_hook_active=True)) or {}).get("decision"))
+        self.assertIsNone((self.run_hook(dict(stop)) or {}).get("decision"))
+
+    def test_replay_after_a_bounce_goes_native(self):
+        self.tool(None)
+        self.tool("aeng1")
+        self.send("eng1", "Check Orion", use_id="send-1")
+        self.send("eng1", "Check Orion", use_id="send-2")
+        con = T.connect()
+        con.execute("UPDATE agents SET status='done' WHERE agent_id='aeng1'")
+        con.close()
+        self.tool(None)
+        self.assertIsNone(self.denied(self.send("eng1", "Check Orion", use_id="send-2")))
+
+
+class HoldOffStopsNothingTest(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {"TEAM_DM_HOLD": "off"})
+        p.start()
+        self.patches.append(p)
+        self.tool(None)
+        self.tool("aeng1")
+        self.tool("aeng2")
+        con = T.connect()
+        T.emit(con, "blocker", "team-harness", "Ordinary blocker", session=SESSION, target="lead")
+        T.emit(con, "blocker", "team-harness", "Old bounce", session=SESSION, target="lead", data={"bounce": 1})
+        con.execute("UPDATE agents SET last_ts=last_ts-600")
+        con.close()
+
+
+    def test_no_hold_code_stops_a_call_or_a_turn(self):
+        events = [{"hook_event_name": "Stop", "stop_hook_active": False, "last_assistant_message": "Done."},
+                  {"hook_event_name": "SubagentStop", "agent_id": "aeng1", "stop_hook_active": False, "last_assistant_message": "Done."},
+                  {"hook_event_name": "PreToolUse", "tool_name": "SendMessage", "tool_use_id": "tu-1", "tool_input": {"to": "eng1", "message": "Hi", "summary": "s"}},
+                  {"hook_event_name": "PreToolUse", "agent_id": "aeng1", "tool_name": "Bash", "tool_use_id": "tu-2", "tool_input": {"command": "ls"}},
+                  {"hook_event_name": "PreToolUse", "agent_id": "aeng2", "tool_name": "SendMessage", "tool_use_id": "tu-3",
+                   "tool_input": {"to": "eng1", "message": "Hi", "summary": "s"}},
+                  {"hook_event_name": "UserPromptSubmit", "prompt": "ok"},
+                  {"hook_event_name": "Notification", "notification_type": "idle_prompt", "message": "x"},
+                  {"hook_event_name": "SubagentStart", "agent_id": "aeng2", "agent_type": "software-engineer"},
+                  {"hook_event_name": "SubagentStop", "agent_id": "aeng2", "stop_hook_active": False, "last_assistant_message": "Done."},
+                  {"hook_event_name": "SubagentStop", "agent_id": "aeng1", "stop_hook_active": False, "last_assistant_message": "Done."},
+                  {"hook_event_name": "Stop", "stop_hook_active": False, "last_assistant_message": "Done."},
+                  {"hook_event_name": "SessionEnd", "reason": "exit"}]
+        for inp in events:
+            out = self.run_hook(dict(inp, session_id=SESSION)) or {}
+            self.assertNotEqual(out.get("decision"), "block", inp)
+            self.assertIsNone(self.denied(out), inp)
+        con = T.connect()
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM events WHERE kind='blocker'").fetchone()[0], 2)
+        con.close()
 
 
 class NativePathTest(Base):

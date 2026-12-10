@@ -422,12 +422,20 @@ class DoneReminderTest(Base):
         for text in ["а що з тегом?", "ще не зробив", "not done yet", "надіслав", "<agent-message from=\"x\">done</agent-message>",
                      "зробивши паузу, продовжу", "senta"]:
             self.assertNotIn("Open-asks reminder", self.prompt(text), text)
+        self.assertIn("Open-asks reminder", self.prompt("зробив"))
+        con = T.connect()
+        T.emit(con, "ask_close", "lead", "", session=SESSION, data={"item": T.open_items(con, SESSION)[0]["id"]})
+        con.close()
         self.assertNotIn("Open-asks reminder", self.prompt("зробив"))
 
     def test_answered_ask_is_not_listed_again(self):
         self.stop(self.ASK)
         tid = self.card("Апрув релізу", None)
         self.assertIn("Апрувни PR #47", self.prompt("апрувнув"))
+        self.assertIn("Апрувни PR #47", self.prompt("готово"))
+        con = T.connect()
+        T.emit(con, "ask_close", "lead", "", session=SESSION, data={"item": T.open_items(con, SESSION)[0]["id"]})
+        con.close()
         got = self.prompt("готово")
         self.assertNotIn("Апрувни PR #47", got)
         self.assertIn(tid, got)
@@ -489,7 +497,10 @@ class NeedsCliTest(Base):
         self.assertIn("v9.9.9", self.cli("--all", session=SESSION))
         self.assertNotIn("Апрувни", self.cli("--session", OTHER))
         self.run_hook({"hook_event_name": "UserPromptSubmit", "session_id": SESSION, "prompt": "апрувнув"})
-        self.assertNotIn("Апрувни PR #47", self.cli())
+        self.assertIn("Апрувни PR #47", self.cli(session=SESSION))
+        self.assertIn("closed #", self.cli("close", "all", session=SESSION))
+        self.assertNotIn("Апрувни PR #47", self.cli(session=SESSION))
+        self.assertIn("v9.9.9", self.cli("--all"))
 
 
 if __name__ == "__main__":

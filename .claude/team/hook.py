@@ -131,30 +131,95 @@ def hold_dm(con, me, ti, use_id=None):
         return None
     con.execute("BEGIN IMMEDIATE")
     try:
-        row = dm_target(con, me, ti.get("to"))
-        if not row:
-            return None
-        busy = (row["name"] and row["agent_id"] != me["agent_id"] and row["status"] == "running" and row["last_tool"] != "SubagentHandback"
-                and (row["last_ts"] or 0) >= T.now() - HOLD_FRESH)
-        merged = use_id and con.execute("SELECT key FROM seen WHERE substr(key, 1, ?) = ? LIMIT 1",
-                                        (len(f"dmuse:{use_id}:"), f"dmuse:{use_id}:")).fetchone()
-        first = merged and con.execute("SELECT id, target FROM events WHERE id=?", (int(merged["key"].rsplit(":", 1)[1]),)).fetchone()
-        if first:
-            return first["id"], first["target"]
-        for r in con.execute("SELECT * FROM events WHERE kind='dm' AND session IS ? AND agent_id IS ? AND text=? AND json_valid(data) "
-                             "AND json_extract(data,'$.agent_id')=? ORDER BY id", (me["session"], me["agent_id"], text, row["agent_id"])):
-            if (use_id and load_data(r["data"]).get("tool_use_id") == use_id) or (busy and r["id"] > (row["cursor"] or 0)):
-                if use_id:
-                    T.once(con, f"dmuse:{use_id}:{r['id']}")
-                return r["id"], r["target"]
-        if not busy:
-            return None
-        eid = T.emit(con, "dm", me["handle"], text, session=me["session"], agent_id=me["agent_id"], actor_type=me["type"],
-                     target=row["handle"], task=T.task_ref(text[:300]) or me.get("task"),
-                     data={"hook_only": True, "agent_id": row["agent_id"], "tool_use_id": use_id})
-        return eid, row["handle"]
-    finally:
+        held = find_or_hold(con, me, text, ti.get("to"), use_id)
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    if not held:
         con.execute("COMMIT")
+    return held
+
+
+def seen_key(con, key):
+    return bool(con.execute("SELECT 1 FROM seen WHERE key=?", (key,)).fetchone())
+
+
+def find_or_hold(con, me, text, to, use_id):
+    row = dm_target(con, me, to)
+    if not row or row["handle"] in LEAD_NAMES or (row["name"] or "") in LEAD_NAMES or row["handle"] == me["handle"]:
+        return None
+    busy = (row["name"] and row["agent_id"] != me["agent_id"] and row["status"] == "running" and row["last_tool"] != "SubagentHandback"
+            and (row["last_ts"] or 0) >= T.now() - HOLD_FRESH)
+    merged = use_id and con.execute("SELECT key FROM seen WHERE substr(key, 1, ?) = ? LIMIT 1",
+                                    (len(f"dmuse:{use_id}:"), f"dmuse:{use_id}:")).fetchone()
+    first = merged and con.execute("SELECT id, target, text, data FROM events WHERE id=?", (int(merged["key"].rsplit(":", 1)[1]),)).fetchone()
+    if first and first["text"] == text and load_data(first["data"]).get("agent_id") == row["agent_id"]:
+        return None if seen_key(con, f"dmbounce:{first['id']}") else (first["id"], first["target"])
+    same = con.execute("SELECT * FROM events WHERE kind='dm' AND session IS ? AND agent_id IS ? AND text=? AND json_valid(data) "
+                       "AND json_extract(data,'$.agent_id')=? ORDER BY id", (me["session"], me["agent_id"], text, row["agent_id"])).fetchall()
+    if any(seen_key(con, f"dmbounce:{r['id']}") for r in same):
+        return None
+    for r in same:
+        if (use_id and load_data(r["data"]).get("tool_use_id") == use_id) or (busy and r["id"] > (row["cursor"] or 0)):
+            if use_id:
+                T.once(con, f"dmuse:{use_id}:{r['id']}")
+            return r["id"], r["target"]
+    if not busy:
+        return None
+    eid = T.emit(con, "dm", me["handle"], text, session=me["session"], agent_id=me["agent_id"], actor_type=me["type"],
+                 target=row["handle"], task=T.task_ref(text[:300]) or me.get("task"),
+                 data={"hook_only": True, "agent_id": row["agent_id"], "tool_use_id": use_id})
+    return eid, row["handle"]
+
+
+def lost_dms(con, session, sender=None, target=None):
+    out = []
+    for r in con.execute("SELECT * FROM events WHERE kind='dm' AND session IS ? AND json_valid(data) AND json_extract(data,'$.hook_only')=1 "
+                         "ORDER BY id", (session,)):
+        to = load_data(r["data"]).get("agent_id")
+        if (sender and r["agent_id"] != sender) or (target and to != target) or seen_key(con, f"dmbounce:{r['id']}"):
+            continue
+        row = T.agent_row(con, to)
+        if not row or (row["cursor"] or 0) >= r["id"]:
+            continue
+        if row["status"] != "running" or (T.now() - r["ts"] > HOLD_FRESH and T.now() - (row["last_ts"] or 0) > HOLD_FRESH):
+            out.append((r, row))
+    return out
+
+
+def bounce(con, r, row):
+    text = (f"Team harness: the held message #{r['id']} from {r['actor']} did not reach {row['handle']}: it stopped, or it made no tool call "
+            f"for {HOLD_FRESH // 60} minutes. Send it again with SendMessage; this time it goes the native way. The text:\n{(r['text'] or '').strip()}")
+    con.execute("SAVEPOINT bounce")
+    try:
+        if T.once(con, f"dmbounce:{r['id']}"):
+            T.emit(con, "blocker", "team-harness", text, session=r["session"], target="lead", task=r["task"], data={"bounce": r["id"]})
+            sender = T.agent_row(con, r["agent_id"])
+            if sender and not str(r["agent_id"]).startswith("lead:"):
+                T.emit(con, "blocker", "team-harness", text, session=r["session"], target=sender["handle"], task=r["task"], data={"bounce": r["id"]})
+    except BaseException:
+        con.execute("ROLLBACK TO bounce")
+        con.execute("RELEASE bounce")
+        raise
+    con.execute("RELEASE bounce")
+
+
+def bounced(con, me, sender=None, target=None):
+    for r, row in lost_dms(con, me["session"], sender=sender, target=target):
+        bounce(con, r, row)
+
+
+def check_lost(con, me):
+    bounced(con, me, None if me["lead"] else me["agent_id"])
+
+
+def unread_bounce(con, me):
+    row = T.agent_row(con, me["agent_id"])
+    if T.dm_hold_mode() != "on" or not row:
+        return []
+    return [r for r in con.execute(
+        "SELECT id, text FROM events WHERE kind='blocker' AND actor='team-harness' AND target='lead' AND session IS ? AND id>? AND json_valid(data) "
+        "AND json_extract(data,'$.bounce') IS NOT NULL ORDER BY id", (me["session"], row["cursor"] or 0)) if not seen_key(con, f"bounceshown:{r['id']}")]
 
 
 def held_text(eid, handle):
@@ -383,6 +448,7 @@ def on_bash(con, me, ti, cwd):
 
 
 PENDING = {}
+AFTER = []
 
 
 def inbox(con, me):
@@ -408,7 +474,10 @@ def set_cursor(con, aid, upto):
 def settle(con):
     for aid, upto in PENDING.items():
         set_cursor(con, aid, upto)
+    for key in AFTER:
+        T.once(con, key)
     PENDING.clear()
+    AFTER.clear()
     if con.in_transaction:
         con.execute("COMMIT")
 
@@ -494,7 +563,11 @@ def held_dms(con, me, row, after):
 
 def held_dm(con, me, row):
     held = held_dms(con, me, row, row["cursor"] or 0)
-    return held[0] if held and T.once(con, f"stopdm:{me['agent_id']}:{held[0]['id']}:{row['cursor'] or 0}") else None
+    key = held and f"stopdm:{me['agent_id']}:{held[0]['id']}:{row['cursor'] or 0}"
+    if not held or seen_key(con, key):
+        return None
+    AFTER.append(key)
+    return held[0]
 
 
 def stop_block(con, inp, row):
@@ -606,6 +679,7 @@ def pre_tool(con, inp):
         reason = T.fail_open(con, me, T.mcp_facts, tool, ti)
         if reason:
             return deny(reason)
+    T.fail_open(con, me, check_lost, gate="dm")
     box = inbox(con, me)
     if box:
         notes.append(box)
@@ -774,6 +848,7 @@ def subagent_start(con, inp):
     T.emit(con, "start", row["handle"], row["description"] or "", session=inp.get("session_id"), agent_id=aid, actor_type=row["type"],
            task=row["task"], data={"type": row["type"], "model": row["model"], "effort": row["effort"], "resumed": bool(existing),
                                    "linked": row["linked"]})
+    T.fail_open(con, T.identity(con, inp), check_lost, gate="dm")
     return ctx("SubagentStart", agent_context(con, row["handle"], row["type"], row["model"], row["effort"], row["task"], aid))
 
 
@@ -879,8 +954,10 @@ def subagent_stop(con, inp):
         if con.in_transaction:
             con.execute("ROLLBACK")
         PENDING.clear()
+        AFTER.clear()
         con.execute("UPDATE agents SET status='done', stopped=?, last_ts=? WHERE agent_id=? AND status='running'",
                     (T.now(), T.now(), inp.get("agent_id")))
+        T.fail_open(con, T.identity(con, inp), bounced, None, inp.get("agent_id"), gate="dm")
         raise
 
 
@@ -899,6 +976,7 @@ def agent_stop(con, inp):
     if not row["linked"]:
         relink(con, inp, T.identity(con, inp))
         row = T.agent_row(con, aid)
+    T.fail_open(con, T.identity(con, inp), check_lost, gate="dm")
     block = stop_block(con, inp, row)
     if block:
         return block
@@ -916,6 +994,7 @@ def agent_stop(con, inp):
         con.execute("COMMIT")
     if late:
         return hold_reply(con, me, late)
+    T.fail_open(con, me, bounced, None, aid, gate="dm")
     con.execute("DELETE FROM claims WHERE agent_id=?", (aid,))
     verdict = parse_verdict(res) if row["type"] in ("reviewer", "codex") else None
     T.emit(con, "stop", row["handle"], T.short(first_line(res), 300), session=row["session"], agent_id=aid, actor_type=row["type"],
@@ -1025,6 +1104,7 @@ SECTION = re.compile(r"рішення|ідеї|перевір|результат
 FULL_SECTION = re.compile(r"^[\W_]*(?:статус|status|примітк[аи]?|notes?)[\W_]*$", re.I)
 SUBHEAD = re.compile(r"^\s{0,3}(#{1,6}\s+.*|\*\*[^*]+\*\*\s*:?|__[^_]+__\s*:?)\s*$")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+BOLD_START = re.compile(r"^\s*(?:\*\*|__)")
 GROUP = re.compile(r"^[*_\s]*(?P<label>(?:пізніше|later)\s+(?:сьогодні|today)|(?:(?:а|на)\s+)?зараз|сьогодні|терміново|до\s+\d{1,2}[:.]\d{2}|"
                    r"today|urgent|right\s+now|asap|пізніше|потім|згодом|now|later)[*_]*\s*(?:(?:[:—–]|\s-\s)[*_\s]*(?P<rest>.*))?$", re.I)
 LATER = re.compile(r"пізніше|потім|згодом|later", re.I)
@@ -1123,7 +1203,8 @@ def done_note(con, me, prompt):
         lines.append(f"- … and {len(asks) - 12} more: {T.CLI} needs")
     return ("Open-asks reminder: the user reports a finished step. These «Потрібен ти» items are open now (asks of this session and "
             "waiting_user cards):\n" + "\n".join(lines) + "\nClose each item the user answered before new work: move its card with "
-            f"`{T.CLI} task done|todo T-n`, and leave answered asks out of the next «Що від тебе» block. Check the list again with `{T.CLI} needs`.")
+            f"`{T.CLI} task done|todo T-n`, close an open item with `{T.CLI} needs close <id>`, and leave answered asks out of the next "
+            f"«Що від тебе» block. Check the list again with `{T.CLI} needs`.")
 
 
 def prompt_submit(con, inp):
@@ -1133,11 +1214,15 @@ def prompt_submit(con, inp):
     prompt = inp.get("prompt") or ""
     backfill_report(con, me["session"], prompt)
     user = bool(prompt.strip()) and not prompt.lstrip().startswith("<")
+    if me["lead"] and user:
+        T.fail_open(con, me, migrate_asks, None, (None, [], []), gate="asks")
     notes = [T.fail_open(con, me, done_note, prompt, gate="asks")] if me["lead"] and user else []
+    notes += [T.fail_open(con, me, card_notes, gate="asks")] if me["lead"] else []
     if user:
         T.emit(con, "request", "user", prompt[:1500], session=me["session"], target="lead", task=T.task_ref(prompt[:300]))
     if me["lead"]:
         lead_tab(con, inp, "work")
+    T.fail_open(con, me, check_lost, gate="dm")
     notes.append(inbox(con, me))
     notes = [n for n in notes if n]
     return ctx("UserPromptSubmit", "\n".join(notes)) if notes else None
@@ -1334,6 +1419,10 @@ def ask_block(lines, i, rest, line_negated):
             block.append(nxt)
             j += 1
             continue
+        if not is_list and seen_list and not blank and not short_label(text) and not FULL_SECTION.match(text) and heading(nxt) is None:
+            block.append(nxt)
+            j += 1
+            continue
         if not is_list and (seen_list or (blank and len(items) > since)):
             break
         if not is_list and not items:
@@ -1353,11 +1442,19 @@ def ask_block(lines, i, rest, line_negated):
         blank = False
         j += 1
     if nows and not all(negated(x) for x in nows):
-        return "\n".join(block).strip()
+        return "\n".join(block).strip(), [x for x in nows if not negated(x)], [x for x in items if x not in nows or negated(x)]
     return None
 
 
 def user_asks(text):
+    return ask_parts(text)[0]
+
+
+def ask_parts(text):
+    return ask_split(text)[:2]
+
+
+def ask_split(text):
     lines = (text or "").splitlines()
     fence = None
     for i, line in enumerate(lines):
@@ -1375,7 +1472,7 @@ def user_asks(text):
         got = ask_block(lines, i, *head)
         if got:
             return got
-    return None
+    return None, [], []
 
 
 def unfenced_lines(text):
@@ -1490,7 +1587,7 @@ def wake_due(con, me, text, ask, path=None):
 
 
 def carried_ask(con, me):
-    r = con.execute("SELECT data FROM events WHERE id>? AND kind='guard' AND agent_id=? AND json_valid(data) AND json_extract(data,'$.gate')='wakeup' "
+    r = con.execute("SELECT data FROM events WHERE id>? AND kind='guard' AND agent_id=? AND json_valid(data) AND json_extract(data,'$.gate') IN ('wakeup','bounce') "
                     "AND json_extract(data,'$.ask') IS NOT NULL ORDER BY id DESC LIMIT 1", (last_turn_end(con, me["agent_id"]), me["agent_id"])).fetchone()
     return load_data(r["data"]).get("ask") if r else None
 
@@ -1507,10 +1604,26 @@ def stop(con, inp):
     session = inp.get("session_id")
     lid = T.lead_id(session)
     me = T.identity(con, inp)
+    T.fail_open(con, me, check_lost, gate="dm")
     text = inp.get("last_assistant_message") or T.last_reply(inp.get("transcript_path"))
-    ask = user_asks(text)
+    ask = own = user_asks(text)
     if inp.get("stop_hook_active") and not ask and not ITEM_CLOSED.search(text or "") and not any(heading(l) for l in unfenced_lines(text)):
         ask = T.fail_open(con, me, carried_ask, gate="wakeup")
+    parts = ask_split(ask) if ask else (None, [], [])
+    T.fail_open(con, me, migrate_asks, ask, parts, bool(inp.get("stop_hook_active") and not own), gate="asks")
+    bounces = None if inp.get("stop_hook_active") else T.fail_open(con, me, unread_bounce, gate="dm")
+    if bounces:
+        box = T.fail_open(con, me, inbox, gate="dm") or ""
+        shown = [r["text"] for r in bounces if f"#{r['id']}]" not in box]
+        box = "\n\n".join(x for x in shown + [box] if x)
+        AFTER.extend(f"bounceshown:{r['id']}" for r in bounces)
+        if box:
+            T.emit(con, "guard", "lead", T.msg("guard.bounce"), session=session, agent_id=lid, actor_type="team-lead",
+                   data={"gate": "bounce", "ask": ask})
+            if ask:
+                T.emit(con, "needs_user", "lead", T.short(ask, 300), session=session, agent_id=lid, actor_type="team-lead",
+                       data={"message": ask[:1500], "type": "lead_ask", "tracked": False})
+            return {"decision": "block", "reason": box}
     if not inp.get("stop_hook_active") and not os.environ.get("TEAM_RITUAL"):
         what = T.fail_open(con, me, wake_due, text, ask, inp.get("transcript_path"), gate="wakeup")
         if what:
@@ -1518,15 +1631,163 @@ def stop(con, inp):
                    data={"gate": "wakeup", "what": what, "ask": ask})
             if ask:
                 T.emit(con, "needs_user", "lead", T.short(ask, 300), session=session, agent_id=lid, actor_type="team-lead",
-                       data={"message": ask[:1500], "type": "lead_ask"})
+                       data={"message": ask[:1500], "type": "lead_ask", "tracked": False})
             return {"decision": "block", "reason": wake_text(what)}
     con.execute("UPDATE agents SET status='idle', last_ts=? WHERE agent_id=?", (T.now(), lid))
     T.emit(con, "tool", "lead", T.msg("turn.end"), session=session, agent_id=lid, actor_type="team-lead", target="Stop")
+    ask = "\n\n".join(x for x in [ask, T.fail_open(con, me, track_items, ask or "", parts[1], parts[2], gate="asks")] if x)
     if ask:
         T.emit(con, "needs_user", "lead", T.short(ask, 300), session=session, agent_id=lid, actor_type="team-lead",
-               data={"message": ask[:1500], "type": "lead_ask"})
+               data={"message": ask[:1500], "type": "lead_ask", "tracked": True})
     lead_tab(con, inp, "ask" if ask else "done")
     return None
+
+
+def migrate_asks(con, me, ask, parts, active=False):
+    skip = {T.ask_key(i) for i in block_items(ask, parts[1], parts[2])} if ask else set()
+    for a in T.open_asks(con, me["session"]):
+        if a["kind"] != "ask" or a["type"] != "lead_ask":
+            continue
+        r = con.execute("SELECT data FROM events WHERE id=?", (int(a["id"].lstrip("#")),)).fetchone()
+        data = load_data(r["data"] if r else None)
+        if (active and data.get("tracked") is False) or not T.once(con, f"askmig:{a['id']}"):
+            continue
+        text, nows, laters = ask_split(data.get("message") or "")
+        known = {i["key"] for i in T.open_items(con, me["session"])} | set(skip)
+        for item in block_items(text or "", nows, laters):
+            if T.ask_key(item) and T.ask_key(item) not in known:
+                known.add(T.ask_key(item))
+                T.emit(con, "ask_item", "lead", T.item_text(item), session=me["session"], agent_id=me["agent_id"], actor_type="team-lead",
+                       data={"blocks": 1})
+
+
+ITEM_BLOCKS = 10
+ITEM_AGE = 24 * 3600
+ITEM_EXPIRY = 48 * 3600
+ITEM_SHOWN = 7
+
+
+def block_items(ask, nows, laters=()):
+    if not ask or not nows:
+        return []
+    groups = block_groups(ask)
+    if groups is None:
+        return [ask]
+    wanted = [n.strip(" *_") for n in nows if n.strip(" *_")]
+    later = [n.strip(" *_") for n in laters if n.strip(" *_")]
+    items = ["\n".join(g) for g in groups if any(n in x for x in g for n in wanted) or not any(n in x for x in g for n in later)]
+    return items or [ask]
+
+
+def block_groups(ask):
+    lines = ask.splitlines()
+    head = heading(lines[0])
+    rest = head[0] if head and head[0].strip(" *_:") else ""
+    if rest:
+        line = lines[0]
+        at = line.rfind(rest)
+        if at < 0:
+            return None
+        cut = at
+        while cut > 0 and not line[cut - 1].isalnum() and line[cut - 1] not in ":—–-":
+            cut -= 1
+        close = cut
+        while close < at and line[close] in "*_":
+            close += 1
+        if close > cut and close < len(line) and line[close] in " \t":
+            cut = close
+        while cut < len(line) and line[cut] in " \t":
+            cut += 1
+        rest = line[cut:]
+    groups = [[rest]] if rest else []
+    fence, gap, base, label = None, False, None, False
+    for line in lines[1:]:
+        if not line.strip():
+            gap = gap or not fence
+            continue
+        fm = FENCE.match(line)
+        if fence:
+            groups[-1].append(line)
+            if fm and fm.group(1)[0] == fence[0] and len(fm.group(1)) >= len(fence) and not fm.group(2).strip():
+                fence = None
+            continue
+        if fm:
+            fence = fm.group(1)
+            if groups:
+                groups[-1].append(line)
+            else:
+                groups.append([line])
+            gap = label = False
+            continue
+        ind = len(line) - len(line.lstrip())
+        mark = BULLET.match(BOLD_START.sub("", line))
+        is_label = not mark and bool(SUBHEAD.match(line) or pure_label(line) is not None or short_label(line))
+        if groups and (label or not ((base is None or ind <= base) and (mark or gap or is_label))):
+            groups[-1].append(line)
+        else:
+            groups.append([line])
+            base = ind if mark and base is None else base
+        label, gap = is_label, False
+    if [x for g in groups for x in g] != [x for x in [rest] + lines[1:] if x.strip()]:
+        return None
+    return groups
+
+
+def track_items(con, me, ask, nows, laters=()):
+    known = {i["key"]: i for i in T.open_items(con, me["session"])}
+    carded = {T.norm(r["text"]) for r in con.execute(
+        "SELECT e.text FROM events e JOIN tasks t ON t.id=json_extract(e.data,'$.card') WHERE e.kind='ask_close' AND e.session IS ? "
+        "AND t.status='waiting_user'", (me["session"],))}
+    now_keys = []
+    for line in block_items(ask, nows, laters):
+        key = T.ask_key(line)
+        if not key or key in now_keys or key in carded:
+            continue
+        now_keys.append(key)
+        if key in known:
+            con.execute("UPDATE events SET data=json_set(COALESCE(data,'{}'), '$.blocks', COALESCE(json_extract(data,'$.blocks'),1)+1) WHERE id=?",
+                        (known[key]["id"],))
+        else:
+            T.emit(con, "ask_item", "lead", T.item_text(line), session=me["session"], agent_id=me["agent_id"], actor_type="team-lead",
+                   data={"blocks": 1})
+    carried = []
+    for item in T.open_items(con, me["session"]):
+        age = T.now() - item["ts"]
+        if item["blocks"] > ITEM_BLOCKS or (item["blocks"] >= 2 and age > ITEM_AGE):
+            item_card(con, me, item)
+        elif item["blocks"] == 1 and age > ITEM_EXPIRY:
+            T.emit(con, "ask_close", "lead", item["text"], session=me["session"], agent_id=me["agent_id"], actor_type="team-lead",
+                   data={"item": item["id"], "expired": True})
+        elif item["key"] not in now_keys:
+            carried.append(T.msg("items.carried_line", text=item["text"], at=hhmm(item["ts"])))
+    if not carried:
+        return None
+    carried.reverse()
+    more = [T.msg("items.more", n=len(carried) - ITEM_SHOWN, cli=T.CLI)] if len(carried) > ITEM_SHOWN else []
+    return T.msg("items.carried") + "\n" + "\n".join(carried[:ITEM_SHOWN] + more)
+
+
+def item_card(con, me, item):
+    if not T.once(con, f"askcard:{item['id']}"):
+        return
+    hours = round((T.now() - item["ts"]) / 3600, 1)
+    tid = T.task_add(con, T.msg("items.card_title", text=T.short(item["text"], 90)), "lead", status="waiting_user", session=me["session"],
+                     note=T.msg("items.card_note", at=time.strftime("%d.%m %H:%M", time.localtime(item["ts"])), blocks=item["blocks"], hours=hours,
+                                text=T.short(item["text"], 1500)))
+    T.emit(con, "ask_close", "lead", item["text"], session=me["session"], agent_id=me["agent_id"], actor_type="team-lead",
+           data={"item": item["id"], "card": tid, "blocks": item["blocks"], "hours": hours})
+
+
+def card_notes(con, me):
+    lines = []
+    for r in con.execute("SELECT * FROM events WHERE kind='ask_close' AND session IS ? AND json_valid(data) AND json_extract(data,'$.card') IS NOT NULL "
+                         "ORDER BY id", (me["session"],)):
+        d = load_data(r["data"])
+        if seen_key(con, f"askcardnote:{r['id']}"):
+            continue
+        AFTER.append(f"askcardnote:{r['id']}")
+        lines.append(T.msg("items.card_moved", text=T.short(r["text"], 120), blocks=d.get("blocks"), hours=d.get("hours"), card=d.get("card"), cli=T.CLI))
+    return "\n".join(lines) or None
 
 
 def session_end(con, inp):
@@ -1536,6 +1797,7 @@ def session_end(con, inp):
     t = T.now()
     con.execute("UPDATE agents SET status='ended', stopped=? WHERE session=? AND status IN ('running','idle')", (t, session))
     con.execute("DELETE FROM claims WHERE session=?", (session,))
+    T.fail_open(con, T.identity(con, inp), bounced, gate="dm")
     lead_tab(con, inp, "end")
     T.emit(con, "session", "lead", T.msg("session.ended", reason=inp.get("reason") or "").strip(), session=session,
            agent_id=T.lead_id(session), actor_type="team-lead", data={"ended": True})
@@ -1543,9 +1805,10 @@ def session_end(con, inp):
 
 
 def notification(con, inp):
+    me = T.identity(con, inp)
+    T.fail_open(con, me, check_lost, gate="dm")
     if inp.get("notification_type") not in USER_NOTIFY:
         return None
-    me = T.identity(con, inp)
     if inp.get("notification_type") == "permission_prompt":
         lead_tab(con, inp, "perm")
     msg = inp.get("message") or ""
@@ -1580,6 +1843,7 @@ def main():
         return
     con = T.connect()
     PENDING.clear()
+    AFTER.clear()
     try:
         out = handler(con, inp)
         if out:

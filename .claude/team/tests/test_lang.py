@@ -261,9 +261,11 @@ class StopHookTest(unittest.TestCase):
         self.stop("Report.\n\n**What I need from you**\n- approve PROJ-34")
         self.stop("Звіт.\n\n**Що від тебе**\n- апрув PROJ-35")
         got = self.stop("Report.\n\n**What I need from you**\n- nothing")
-        self.assertEqual(len(got), 2)
+        self.assertEqual(len(got), 3)
         self.assertIn("approve PROJ-34", got[0])
         self.assertIn("апрув PROJ-35", got[1])
+        self.assertIn("approve PROJ-34", got[2])
+        self.assertIn("апрув PROJ-35", got[2])
 
 
 class MsgTest(unittest.TestCase):
